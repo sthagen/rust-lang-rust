@@ -263,7 +263,7 @@ impl CandidateHeadUsages {
 /// Whether evaluating a given goal should be done with a lower available depth from
 /// its parent goal.
 ///
-/// Normally, it should be `Yes`, but among rustc's predicate goals, `normalizes-to`
+/// Normally, it should be `Yes`, but among rustc's predicate goals, `select-assoc-candidate`
 /// goals are exceptions. They act like functions that used for normalizing associated
 /// terms while evaluating projection goals with fully unconstrained expected term.
 /// We don't want to lower the available depths for those function-like goals, otherwise
@@ -1398,6 +1398,11 @@ impl<D: Delegate<Cx = X>, X: Cx> SearchGraph<D, X> {
             //
             // See tests/ui/traits/next-solver/cycles/fixpoint-rerun-all-cycle-heads.rs
             // for an example.
+            //
+            // FIXME: We should assert that region constraints match when both results
+            // have certainty `Yes` but the weakened leak check means there
+            // may be additional constraints involving leaked placeholders.
+            // See `tests/ui/traits/next-solver/cycles/leak-check-coinductive-cycle.rs`.
             //
             // Check whether we reached a fixpoint, either because the final result
             // is equal to the provisional result of the previous iteration, or because

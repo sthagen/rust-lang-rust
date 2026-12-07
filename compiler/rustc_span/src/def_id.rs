@@ -10,7 +10,7 @@ use rustc_data_structures::unhash::Unhasher;
 use rustc_hashes::Hash64;
 use rustc_index::Idx;
 use rustc_macros::{BlobDecodable, Decodable, Encodable, StableHash};
-use rustc_serialize::{Decodable, Encodable};
+use rustc_serialize::{ContextOrd, Decodable, Encodable};
 
 use crate::{BlobDecoder, SpanEncoder, Symbol};
 
@@ -21,6 +21,13 @@ rustc_index::newtype_index! {
     #[orderable]
     #[debug_format = "crate{}"]
     pub struct CrateNum {}
+}
+
+impl<E: SpanEncoder> ContextOrd<&E> for CrateNum {
+    fn stable_cmp_with_context(context: &E) -> impl FnMut(&Self, &Self) -> std::cmp::Ordering {
+        let hasher = context.def_path_hasher();
+        move |id1, id2| hasher(id1.as_def_id()).cmp(&hasher(id2.as_def_id()))
+    }
 }
 
 /// Item definitions in the currently-compiled crate would have the `CrateNum`
@@ -195,6 +202,11 @@ impl StableCrateId {
     }
 
     #[inline]
+    pub fn as_hash(self) -> Hash64 {
+        self.0
+    }
+
+    #[inline]
     pub fn as_u64(self) -> u64 {
         self.0.as_u64()
     }
@@ -227,7 +239,8 @@ rustc_index::newtype_index! {
 // On below-64 bit systems we can simply use the derived `Hash` impl
 #[cfg_attr(not(target_pointer_width = "64"), derive(Hash))]
 #[repr(C)]
-#[rustc_pass_by_value]
+#[cfg_attr(bootstrap, rustc_pass_by_value)]
+#[cfg_attr(not(bootstrap), lint::pass_by_value)]
 // We guarantee field order. Note that the order is essential here, see below why.
 pub struct DefId {
     // cfg-ing the order of fields so that the `DefIndex` which is high entropy always ends up in
@@ -410,12 +423,26 @@ impl<D: BlobDecoder> Decodable<D> for LocalDefId {
     }
 }
 
+impl<E: SpanEncoder> ContextOrd<&E> for LocalDefId {
+    fn stable_cmp_with_context(context: &E) -> impl FnMut(&Self, &Self) -> std::cmp::Ordering {
+        let hasher = context.def_path_hasher();
+        move |id1, id2| hasher(id1.to_def_id()).cmp(&hasher(id2.to_def_id()))
+    }
+}
+
 rustc_data_structures::define_id_collections!(
     LocalDefIdMap,
     LocalDefIdSet,
     LocalDefIdMapEntry,
     LocalDefId
 );
+
+impl<E: SpanEncoder> ContextOrd<&E> for DefId {
+    fn stable_cmp_with_context(context: &E) -> impl FnMut(&Self, &Self) -> std::cmp::Ordering {
+        let hasher = context.def_path_hasher();
+        move |id1, id2| hasher(*id1).cmp(&hasher(*id2))
+    }
+}
 
 impl StableHash for DefId {
     #[inline]

@@ -3,18 +3,17 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 
 use rustc_data_structures::profiling::SelfProfilerRef;
-use rustc_errors::DiagCtxtHandle;
-use rustc_middle::dep_graph::WorkProduct;
-use rustc_session::{Session, config};
+use rustc_middle::dep_graph::IncrCompSession;
+use rustc_session::Session;
 
 use crate::back::lto::ThinModule;
 use crate::back::write::{
     CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
 };
-use crate::{CompiledModule, ModuleCodegen};
+use crate::{CachedModuleCodegen, CompiledModule, ModuleCodegen};
 
 pub trait WriteBackendMethods: Clone + 'static {
-    type Module: Send + Sync;
+    type Module: Send;
     type TargetMachine;
     type ModuleBuffer: ModuleBufferMethods;
     type ThinData: Send + Sync;
@@ -28,11 +27,7 @@ pub trait WriteBackendMethods: Clone + 'static {
     fn thread_profiler() -> Box<dyn Any> {
         Box::new(())
     }
-    fn target_machine_factory(
-        &self,
-        sess: &Session,
-        opt_level: config::OptLevel,
-    ) -> TargetMachineFactoryFn<Self>;
+    fn target_machine_factory(&self, sess: &Session) -> TargetMachineFactoryFn<Self>;
     /// Performs fat LTO by merging all modules into a single one, running autodiff
     /// if necessary and running any further optimizations
     fn optimize_and_codegen_fat_lto(
@@ -48,13 +43,13 @@ pub trait WriteBackendMethods: Clone + 'static {
     /// lists, one of the modules that need optimization and another for modules that
     /// can simply be copied over from the incr. comp. cache.
     fn run_thin_lto(
+        sess: &Session,
         cgcx: &CodegenContext,
-        prof: &SelfProfilerRef,
-        dcx: DiagCtxtHandle<'_>,
+        incr_comp_session: Option<&IncrCompSession>,
         exported_symbols_for_lto: &[String],
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
-    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>);
+    ) -> (Vec<ThinModule<Self>>, Vec<CachedModuleCodegen>);
     fn optimize(
         cgcx: &CodegenContext,
         prof: &SelfProfilerRef,

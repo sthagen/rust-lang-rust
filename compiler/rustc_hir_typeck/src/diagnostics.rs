@@ -196,7 +196,7 @@ pub(crate) struct ExplicitDestructorCall {
     #[label("explicit destructor calls not allowed")]
     pub span: Span,
     #[subdiagnostic]
-    pub sugg: ExplicitDestructorCallSugg,
+    pub sugg: Option<ExplicitDestructorCallSugg>,
 }
 
 #[derive(Subdiagnostic)]
@@ -894,7 +894,7 @@ pub(crate) struct NoAssociatedItem<'tcx> {
 )]
 pub(crate) struct CandidateTraitNote {
     #[primary_span]
-    pub span: Span,
+    pub span: MultiSpan,
     pub trait_name: String,
     pub item_name: Ident,
     pub action_or_ty: String,
@@ -1354,10 +1354,12 @@ pub(crate) struct FloatLiteralF32Fallback {
 
 #[derive(Subdiagnostic)]
 #[multipart_suggestion(
-    "parentheses are required to parse this as an expression",
+    "parentheses are required to parse this as {$an} {$op} expression",
     applicability = "machine-applicable"
 )]
 pub(crate) struct ExprParenthesesNeeded {
+    an: &'static str,
+    op: &'static str,
     #[suggestion_part(code = "(")]
     left: Span,
     #[suggestion_part(code = ")")]
@@ -1365,8 +1367,8 @@ pub(crate) struct ExprParenthesesNeeded {
 }
 
 impl ExprParenthesesNeeded {
-    pub(crate) fn surrounding(s: Span) -> Self {
-        ExprParenthesesNeeded { left: s.shrink_to_lo(), right: s.shrink_to_hi() }
+    pub(crate) fn surrounding(s: Span, an: &'static str, op: &'static str) -> Self {
+        ExprParenthesesNeeded { an, op, left: s.shrink_to_lo(), right: s.shrink_to_hi() }
     }
 }
 
@@ -1393,4 +1395,24 @@ pub(crate) struct WrapConstBlock {
     pub left: Span,
     #[suggestion_part(code = " }}")]
     pub right: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("the `{$adt_name}` must contain one field for wrapping the return value in delegation")]
+pub(crate) struct DelegationInvalidAdtForReturnWrapping {
+    #[primary_span]
+    pub span: Span,
+    pub adt_name: String,
+}
+
+#[derive(Diagnostic)]
+#[diag("field `{$field}` cannot be accessed")]
+pub(crate) struct FieldNotPartOfView<'tcx> {
+    pub(crate) field: Symbol,
+    #[primary_span]
+    pub(crate) span: Span,
+    #[note("this expression has type {$ty}, of which only {$fields} can be accessed")]
+    pub(crate) note: Span,
+    pub(crate) ty: Ty<'tcx>,
+    pub(crate) fields: DiagSymbolList,
 }

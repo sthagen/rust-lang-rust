@@ -1,8 +1,13 @@
 //! Library containing Id types from `rustc_hir`, split out so crates can use it without depending
 //! on all of `rustc_hir` (which is large and depends on other large things like `rustc_target`).
+
+// tidy-alphabetical-start
 #![allow(internal_features)]
 #![feature(negative_impls)]
+#![feature(register_tool)]
 #![feature(rustc_attrs)]
+#![register_tool(lint)]
+// tidy-alphabetical-end
 
 pub mod def_path_hash_map;
 pub mod definitions;
@@ -16,6 +21,7 @@ use rustc_data_structures::stable_hash::{
     StableHash, StableHashCtxt, StableHasher, StableOrd, ToStableHashKey,
 };
 use rustc_macros::{Decodable, Encodable, StableHash};
+use rustc_serialize::ContextOrd;
 use rustc_span::def_id::{CRATE_DEF_ID, DefId, DefIndex, DefPathHash, LocalDefId, LocalModId};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Encodable, Decodable)]
@@ -94,7 +100,8 @@ impl ToStableHashKey for OwnerId {
 /// incremental compilation where we have to persist things through changes to
 /// the code base.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Encodable, Decodable, StableHash)]
-#[rustc_pass_by_value]
+#[cfg_attr(bootstrap, rustc_pass_by_value)]
+#[cfg_attr(not(bootstrap), lint::pass_by_value)]
 pub struct HirId {
     pub owner: OwnerId,
     pub local_id: ItemLocalId,
@@ -174,6 +181,12 @@ rustc_index::newtype_index! {
     #[encodable]
     #[orderable]
     pub struct ItemLocalId {}
+}
+
+impl<E> ContextOrd<E> for ItemLocalId {
+    fn stable_cmp_with_context(_context: E) -> impl FnMut(&Self, &Self) -> std::cmp::Ordering {
+        <Self as Ord>::cmp
+    }
 }
 
 impl ItemLocalId {

@@ -3,7 +3,7 @@
 use crate::{
     core_arch::{simd::*, x86::*},
     intrinsics::simd::*,
-    intrinsics::sqrtf32,
+    intrinsics::sqrt,
     mem, ptr,
 };
 
@@ -123,7 +123,7 @@ pub const fn _mm_div_ps(a: __m128, b: __m128) -> __m128 {
 #[cfg_attr(test, assert_instr(sqrtss))]
 #[stable(feature = "simd_x86", since = "1.27.0")]
 pub fn _mm_sqrt_ss(a: __m128) -> __m128 {
-    unsafe { simd_insert!(a, 0, sqrtf32(_mm_cvtss_f32(a))) }
+    unsafe { simd_insert!(a, 0, sqrt(_mm_cvtss_f32(a))) }
 }
 
 /// Returns the square root of packed single-precision (32-bit) floating-point
@@ -1215,15 +1215,7 @@ pub const unsafe fn _mm_load_ps(p: *const f32) -> __m128 {
 #[stable(feature = "simd_x86", since = "1.27.0")]
 #[rustc_const_unstable(feature = "stdarch_const_x86", issue = "149298")]
 pub const unsafe fn _mm_loadu_ps(p: *const f32) -> __m128 {
-    // Note: Using `*p` would require `f32` alignment, but `movups` has no
-    // alignment restrictions.
-    let mut dst = _mm_undefined_ps();
-    ptr::copy_nonoverlapping(
-        p as *const u8,
-        ptr::addr_of_mut!(dst) as *mut u8,
-        mem::size_of::<__m128>(),
-    );
-    dst
+    p.cast::<__m128>().read_unaligned()
 }
 
 /// Loads four `f32` values from aligned memory into a `__m128` in reverse
@@ -1358,11 +1350,7 @@ pub const unsafe fn _mm_store_ps(p: *mut f32, a: __m128) {
 #[stable(feature = "simd_x86", since = "1.27.0")]
 #[rustc_const_unstable(feature = "stdarch_const_x86", issue = "149298")]
 pub const unsafe fn _mm_storeu_ps(p: *mut f32, a: __m128) {
-    ptr::copy_nonoverlapping(
-        ptr::addr_of!(a) as *const u8,
-        p as *mut u8,
-        mem::size_of::<__m128>(),
-    );
+    p.cast::<__m128>().write_unaligned(a)
 }
 
 /// Stores four 32-bit floats into *aligned* memory in reverse order.

@@ -1,3 +1,4 @@
+use rustc_ast::Mutability;
 use rustc_hir::def_id::{CRATE_DEF_ID, LocalDefId};
 use rustc_infer::infer::TyCtxtInferExt;
 use rustc_infer::traits::{Obligation, ObligationCause};
@@ -25,7 +26,7 @@ pub(crate) fn type_implements_dyn_trait<'tcx, M: Machine<'tcx>>(
 
     let ty::Dynamic(preds, _) = trait_ty.kind() else {
         span_bug!(
-            ecx.find_closest_untracked_caller_location(),
+            ecx.cur_span(),
             "Invalid type provided to type_implements_predicates. U must be dyn Trait, got {trait_ty}."
         );
     };
@@ -86,9 +87,9 @@ pub(crate) fn create_static_alloc<'tcx>(
     let (size, align) =
         GlobalAlloc::Static(static_def_id.into()).size_and_align(*ecx.tcx, ecx.typing_env);
     assert_eq!(size, layout.size);
-    assert!(align >= layout.align.abi);
+    assert!(align >= layout.align);
 
-    let alloc = Allocation::try_new(size, align, AllocInit::Uninit, ())?;
+    let alloc = Allocation::try_new(size, align, AllocInit::Uninit, Mutability::Mut, ())?;
     let alloc_id = ecx.tcx.reserve_and_set_static_alloc(static_def_id.into());
     assert_eq!(ecx.machine.static_root_ids, None);
     ecx.machine.static_root_ids = Some((alloc_id, static_def_id));

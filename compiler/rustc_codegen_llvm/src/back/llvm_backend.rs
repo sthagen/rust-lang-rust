@@ -2,9 +2,12 @@
 //! and related traits for the LLVM codegen backend.
 
 use std::any::Any;
+use std::cell::OnceCell;
 use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
+use std::ptr;
 
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_codegen_ssa::back::lto::ThinModule;
@@ -13,16 +16,19 @@ use rustc_codegen_ssa::back::write::{
     TargetMachineFactoryFn, ThinLtoInput,
 };
 use rustc_codegen_ssa::traits::{CodegenBackend, ExtraBackendMethods, WriteBackendMethods};
-use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleCodegen, TargetConfig};
+use rustc_codegen_ssa::{
+    CachedModuleCodegen, CompiledModule, CompiledModules, CrateInfo, ModuleCodegen, TargetConfig,
+    target_features,
+};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle};
 use rustc_metadata::EncodedMetadata;
-use rustc_middle::dep_graph::{WorkProduct, WorkProductMap};
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OptLevel, OutputFilenames, PrintKind, PrintRequest};
-use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+use rustc_session::config::{JobsMode, LtoCli, OptLevel, OutputFilenames, PrintKind, PrintRequest};
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{Symbol, sym};
-use rustc_target::spec::{RelocModel, TlsModel};
+use rustc_target::spec::{RelocModel, SplitDebuginfo, TlsModel};
 
 use crate::back::owned_target_machine::OwnedTargetMachine;
 use crate::back::write::{create_informational_target_machine, create_target_machine};
@@ -59,11 +65,10 @@ impl ExtraBackendMethods for LlvmCodegenBackend {
         methods: &[AllocatorMethod],
     ) -> ModuleLlvm {
         let module_llvm = ModuleLlvm::new_metadata(tcx, module_name);
-        let cx =
-            SimpleCx::new(module_llvm.llmod(), &module_llvm.llcx, tcx.data_layout.pointer_size());
-        unsafe {
-            allocator::codegen(tcx, cx, module_name, methods);
-        }
+        module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, .. }| {
+            let cx = SimpleCx::new(llmod, llcx, tcx.data_layout.pointer_size());
+            unsafe { allocator::codegen(tcx, cx, module_name, methods) };
+        });
         module_llvm
     }
     fn compile_codegen_unit(
@@ -85,12 +90,8 @@ impl WriteBackendMethods for LlvmCodegenBackend {
     fn thread_profiler() -> Box<dyn Any> {
         Box::new(TimeTraceProfiler::new())
     }
-    fn target_machine_factory(
-        &self,
-        sess: &Session,
-        optlvl: OptLevel,
-    ) -> TargetMachineFactoryFn<Self> {
-        back::write::target_machine_factory(sess, optlvl)
+    fn target_machine_factory(&self, sess: &Session) -> TargetMachineFactoryFn<Self> {
+        back::write::target_machine_factory(sess, sess.opts.optimize)
     }
     fn optimize_and_codegen_fat_lto(
         sess: &Session,
@@ -101,7 +102,7 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
-        let mut module = back::lto::run_fat(
+        let module = back::lto::run_fat(
             cgcx,
             &sess.prof,
             shared_emitter,
@@ -113,22 +114,22 @@ impl WriteBackendMethods for LlvmCodegenBackend {
 
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
         let dcx = dcx.handle();
-        back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &mut module, false);
+        back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &module, false);
 
         back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
     }
     fn run_thin_lto(
+        sess: &Session,
         cgcx: &CodegenContext,
-        prof: &SelfProfilerRef,
-        dcx: DiagCtxtHandle<'_>,
+        incr_comp_session: Option<&IncrCompSession>,
         exported_symbols_for_lto: &[String],
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
-    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+    ) -> (Vec<ThinModule<Self>>, Vec<CachedModuleCodegen>) {
         back::lto::run_thin(
+            sess,
             cgcx,
-            prof,
-            dcx,
+            incr_comp_session,
             exported_symbols_for_lto,
             each_linked_rlib_for_lto,
             modules,
@@ -141,7 +142,7 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         module: &mut ModuleCodegen<Self::Module>,
         config: &ModuleConfig,
     ) {
-        back::write::optimize(cgcx, prof, shared_emitter, module, config)
+        back::write::optimize(cgcx, prof, shared_emitter, module, config);
     }
     fn optimize_and_codegen_thin(
         cgcx: &CodegenContext,
@@ -162,7 +163,9 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         back::write::codegen(cgcx, prof, shared_emitter, module, config)
     }
     fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
-        back::lto::ModuleBuffer::new(module.llmod(), is_thin)
+        module.with_module_refs(|ModuleRefs { llmod, .. }| {
+            back::lto::ModuleBuffer::new(llmod, is_thin)
+        })
     }
 }
 
@@ -177,11 +180,20 @@ impl CodegenBackend for LlvmCodegenBackend {
         "llvm"
     }
 
-    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         llvm_util::init(sess); // Make sure llvm is inited
 
-        let global_backend_features =
-            llvm_util::global_llvm_features(sess, /* for_cfg */ false);
+        // Target features: first compute just the base set, as that's what `target_config` needs.
+        // Then add `-Ctarget-feature`.
+        let mut backend_target_features = llvm_util::base_llvm_features(sess);
+        let config = target_config(sess, &backend_target_features);
+        target_features::flag_to_backend_features(
+            sess,
+            llvm_util::extend_with_llvm_features_for_rust_feature(
+                sess,
+                &mut backend_target_features,
+            ),
+        );
 
         // autodiff is based on Enzyme, a library which we might not have available, when it was
         // neither build, nor downloaded via rustup. If autodiff is used, but not available we emit
@@ -205,6 +217,47 @@ impl CodegenBackend for LlvmCodegenBackend {
             }
         }
 
+        // -Zllvm-tpde requires the TPDE pass plugin, which may not be available. If TPDE is used but not available,
+        // we emit an early error here and abort compilation.
+        {
+            match llvm::TpdeWrapper::get_or_init(
+                &sess.opts.sysroot,
+                &sess.opts.unstable_opts.llvm_tpde,
+            ) {
+                Ok(_) => {}
+                Err(llvm::TpdeLibraryError::NotFound { err }) => {
+                    sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentMissing { err });
+                }
+                Err(llvm::TpdeLibraryError::LoadFailed { err }) => {
+                    sess.dcx().emit_fatal(crate::diagnostics::TpdeComponentUnavailable { err });
+                }
+            }
+
+            if sess.opts.unstable_opts.llvm_tpde.is_some() {
+                if !matches!(sess.opts.optimize, OptLevel::No | OptLevel::Less) {
+                    sess.dcx().emit_warn(crate::diagnostics::TpdeHighOptLevel);
+                }
+
+                if matches!(sess.opts.jobs.frontend, JobsMode::Sequential) {
+                    sess.dcx().emit_warn(crate::diagnostics::TpdeSerialFrontend);
+                }
+
+                if sess.target.requires_lto
+                    || !matches!(sess.early_lto(), LtoCli::No | LtoCli::Unspecified)
+                {
+                    sess.dcx().emit_fatal(crate::diagnostics::TpdeLtoUsed);
+                }
+
+                // JUSTIFICATION: the session doesn't exist at this point.
+                #[allow(rustc::bad_opt_access)]
+                if sess.opts.cg.split_debuginfo.unwrap_or(sess.target.split_debuginfo)
+                    != SplitDebuginfo::Off
+                {
+                    sess.dcx().emit_fatal(crate::diagnostics::TpdeSplitDebugInfoUsed);
+                }
+            }
+        }
+
         // Intrinsics whose fallback body will not be used by the LLVM backend.
         let replaced_intrinsics = {
             #[rustfmt::skip]
@@ -217,23 +270,22 @@ impl CodegenBackend for LlvmCodegenBackend {
                 sym::integer_max,
                 sym::integer_min,
 
-                // Fallback via libm, but the LLVM intrinsic is used instead.
+                // Fallback via libm/compiler-builtins, but the LLVM intrinsic is used instead.
                 sym::sin,
                 sym::cos,
-                sym::powf16, sym::powf32, sym::powf64,
+                sym::powf,
+                sym::powi,
+                sym::sqrt,
                 sym::exp,
                 sym::exp2,
                 sym::log,
                 sym::log10,
                 sym::log2,
+                sym::floor, sym::ceil, sym::trunc,
+                sym::round, sym::round_ties_even,
+                sym::fma,
 
-                // Fallback via f32 or f64, but the LLVM intrinsic is used instead.
-                sym::floorf16, sym::ceilf16, sym::truncf16,
-                sym::round_ties_even_f16, sym::roundf16,
-                sym::sqrtf16, sym::powif16,
-                sym::fmaf16,
-
-                sym::copysignf16, sym::copysignf32, sym::copysignf64, sym::copysignf128,
+                sym::copysign,
             ];
 
             will_not_use_fallback
@@ -246,12 +298,14 @@ impl CodegenBackend for LlvmCodegenBackend {
         // cranelift/GCC even if they have dedicated implementations.
         let fallback_intrinsics = vec![sym::type_id_eq];
 
-        CodegenBackendInit {
-            global_backend_features,
-            replaced_intrinsics,
-            fallback_intrinsics,
+        let init = CodegenBackendInit {
+            backend_target_features,
+            replaced_rustc_intrinsics: replaced_intrinsics,
+            fallback_rustc_intrinsics: fallback_intrinsics,
             thin_lto_supported: true,
-        }
+        };
+
+        (init, config)
     }
 
     fn print(&self, req: &PrintRequest, out: &mut String, sess: &Session) {
@@ -325,10 +379,6 @@ impl CodegenBackend for LlvmCodegenBackend {
         llvm_util::target_has_mnemonic(sess, mnemonic)
     }
 
-    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
-        target_config(sess)
-    }
-
     fn target_cpu(&self, sess: &Session) -> String {
         crate::llvm_util::target_cpu(sess).to_string()
     }
@@ -361,15 +411,28 @@ impl CodegenBackend for LlvmCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        incr_comp_session: Option<&IncrCompSession>,
-        outputs: &OutputFilenames,
-        crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
-        let (compiled_modules, work_products) = ongoing_codegen
+        incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
+        ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<LlvmCodegenBackend>>()
             .expect("Expected LlvmCodegenBackend's OngoingCodegen, found Box<Any>")
-            .join(sess, incr_comp_session, crate_info);
+            .join(sess, incr_comp_session)
+    }
 
+    fn perform_lto(
+        &self,
+        ongoing_codegen: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&mut IncrCompSession>,
+        crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        ongoing_codegen
+            .downcast::<rustc_codegen_ssa::back::write::PendingLto<LlvmCodegenBackend>>()
+            .expect("Expected LlvmCodegenBackend's PendingLto, found Box<Any>")
+            .perform_lto(sess, incr_comp_session, crate_info)
+    }
+
+    fn post_codegen_metrics(&self, sess: &Session, outputs: &OutputFilenames) {
         if sess.opts.unstable_opts.llvm_time_trace {
             sess.time("llvm_dump_timing_file", || {
                 let file_name = outputs.with_extension("llvm_timings.json");
@@ -377,21 +440,33 @@ impl CodegenBackend for LlvmCodegenBackend {
             });
         }
 
-        (compiled_modules, work_products)
-    }
+        if sess.codegen_units().as_usize() == 1 && sess.opts.unstable_opts.time_llvm_passes {
+            let timings =
+                llvm::build_string(|s| unsafe { llvm::LLVMRustPrintPassTimings(s) }).unwrap();
+            print!("{timings}");
+        }
 
-    fn print_pass_timings(&self) {
-        let timings = llvm::build_string(|s| unsafe { llvm::LLVMRustPrintPassTimings(s) }).unwrap();
-        print!("{timings}");
-    }
+        if sess.print_llvm_stats() {
+            let stats =
+                llvm::build_string(|s| unsafe { llvm::LLVMRustPrintStatistics(s) }).unwrap();
+            print!("{stats}");
+        }
 
-    fn print_statistics(&self) {
-        let stats = llvm::build_string(|s| unsafe { llvm::LLVMRustPrintStatistics(s) }).unwrap();
-        print!("{stats}");
-    }
+        if let Some(out_path) = sess.print_llvm_stats_json() {
+            let llvm_stats_json =
+                llvm::build_string(|s| unsafe { llvm::LLVMRustPrintStatisticsJSON(s) }).unwrap();
 
-    fn print_statistics_json(&self) -> String {
-        llvm::build_string(|s| unsafe { llvm::LLVMRustPrintStatisticsJSON(s) }).unwrap()
+            if !llvm_stats_json.is_empty() {
+                if let Err(e) = std::fs::write(out_path, llvm_stats_json) {
+                    sess.dcx().err(format!("failed to write stats to {out_path}: {e}"));
+                }
+            } else {
+                sess.dcx().warn(format!(
+                    "requested to print LLVM statistics to JSON file {out_path}, but the codegen backend \
+                    did not provide any statistics",
+                ));
+            }
+        }
     }
 
     fn link(
@@ -421,40 +496,63 @@ impl CodegenBackend for LlvmCodegenBackend {
 }
 
 pub struct ModuleLlvm {
-    pub(crate) llcx: &'static mut llvm::Context,
-    llmod_raw: *const llvm::Module,
+    llcx_raw: ptr::NonNull<llvm::ContextRaw>,
+    llmod_raw: ptr::NonNull<llvm::ModuleRaw>,
 
     // This field is `ManuallyDrop` because it is important that the `TargetMachine`
     // is disposed prior to the `Context` being disposed otherwise UAFs can occur.
-    pub(crate) tm: ManuallyDrop<OwnedTargetMachine>,
+    tm: ManuallyDrop<OwnedTargetMachine>,
+
+    /// Saved ThinLTO buffer for embedding in the object file.
+    ///
+    /// This is currently a `OnceCell` to avoid aliasing problems when writing to it
+    /// from code that also wants to pass around a shared ref to `ModuleCodegen`.
+    pub(crate) thin_lto_buffer: OnceCell<Vec<u8>>,
 }
 
+// An LLVM context can only be used by one thread at a time. But we can move the entire context and
+// all objects inside it to another thread (needed for parallel codegen). This is sound because
+// `ModuleLlvm` owns the context and only allows borrowing LLVM objects tied to the context.
 unsafe impl Send for ModuleLlvm {}
-unsafe impl Sync for ModuleLlvm {}
+
+/// Shared helper to call [`llvm::LLVMContextCreate`] and then configure
+/// [`llvm::LLVMContextSetDiscardValueNames`].
+fn create_context_and_set_fewer_names(fewer_names: bool) -> ptr::NonNull<llvm::ContextRaw> {
+    unsafe {
+        let llcx_raw = llvm::LLVMContextCreate();
+        llvm::LLVMContextSetDiscardValueNames(
+            llvm::wrap_llcx(llcx_raw),
+            fewer_names.to_llvm_bool(),
+        );
+        llcx_raw
+    }
+}
 
 impl ModuleLlvm {
     pub(crate) fn new(tcx: TyCtxt<'_>, mod_name: &str) -> Self {
         unsafe {
-            let llcx = llvm::LLVMContextCreate();
-            llvm::LLVMContextSetDiscardValueNames(llcx, tcx.sess.fewer_names().to_llvm_bool());
-            let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
+            let llcx_raw = create_context_and_set_fewer_names(tcx.sess.fewer_names());
+            let llmod_raw =
+                context::create_module(tcx, llvm::wrap_llcx(llcx_raw), mod_name).llmod_raw();
             ModuleLlvm {
                 llmod_raw,
-                llcx,
+                llcx_raw,
                 tm: ManuallyDrop::new(create_target_machine(tcx, mod_name)),
+                thin_lto_buffer: OnceCell::new(),
             }
         }
     }
 
     pub(crate) fn new_metadata(tcx: TyCtxt<'_>, mod_name: &str) -> Self {
         unsafe {
-            let llcx = llvm::LLVMContextCreate();
-            llvm::LLVMContextSetDiscardValueNames(llcx, tcx.sess.fewer_names().to_llvm_bool());
-            let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
+            let llcx_raw = create_context_and_set_fewer_names(tcx.sess.fewer_names());
+            let llmod_raw =
+                context::create_module(tcx, llvm::wrap_llcx(llcx_raw), mod_name).llmod_raw();
             ModuleLlvm {
                 llmod_raw,
-                llcx,
+                llcx_raw,
                 tm: ManuallyDrop::new(create_informational_target_machine(tcx.sess)),
+                thin_lto_buffer: OnceCell::new(),
             }
         }
     }
@@ -467,17 +565,32 @@ impl ModuleLlvm {
         dcx: DiagCtxtHandle<'_>,
     ) -> Self {
         unsafe {
-            let llcx = llvm::LLVMContextCreate();
-            llvm::LLVMContextSetDiscardValueNames(llcx, cgcx.fewer_names.to_llvm_bool());
-            let llmod_raw = back::lto::parse_module(llcx, name, buffer, dcx);
+            let llcx_raw = create_context_and_set_fewer_names(cgcx.fewer_names);
+            let llmod_raw =
+                back::lto::parse_module(llvm::wrap_llcx(llcx_raw), name, buffer, dcx).llmod_raw();
             let tm = tm_factory(dcx, TargetMachineFactoryConfig::new(cgcx, name.to_str().unwrap()));
 
-            ModuleLlvm { llmod_raw, llcx, tm: ManuallyDrop::new(tm) }
+            ModuleLlvm {
+                llmod_raw,
+                llcx_raw,
+                tm: ManuallyDrop::new(tm),
+                thin_lto_buffer: OnceCell::new(),
+            }
         }
     }
 
-    pub(crate) fn llmod(&self) -> &llvm::Module {
-        unsafe { &*self.llmod_raw }
+    /// Passes a [`ModuleRefs`] struct to a callback function, giving it scoped
+    /// access to the resources owned by this module.
+    ///
+    /// Passing the references to a callback ensures that they have coherent
+    /// `'ll` lifetimes, and that they can't escape the callback.
+    pub(crate) fn with_module_refs<R>(
+        &self,
+        inner_fn: impl for<'ll> FnOnce(ModuleRefs<'ll>) -> R,
+    ) -> R {
+        let llcx = unsafe { llvm::wrap_llcx(self.llcx_raw) };
+        let llmod = unsafe { llvm::wrap_llmod(llcx, self.llmod_raw) };
+        inner_fn(ModuleRefs { llcx, llmod, tm: self.tm.raw(), _ph: PhantomData })
     }
 }
 
@@ -485,7 +598,20 @@ impl Drop for ModuleLlvm {
     fn drop(&mut self) {
         unsafe {
             ManuallyDrop::drop(&mut self.tm);
-            llvm::LLVMContextDispose(&mut *(self.llcx as *mut _));
+            llvm::LLVMContextDispose(self.llcx_raw);
         }
     }
+}
+
+/// Bundle of references provided by [`ModuleLlvm::with_module_refs`].
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleRefs<'ll> {
+    pub(crate) llcx: llvm::Context<'ll>,
+    pub(crate) llmod: llvm::Module<'ll>,
+    pub(crate) tm: &'ll llvm::TargetMachine,
+    /// Make sure `'ll` is invariant, even if no fields happen to require that.
+    ///
+    /// FIXME(Zalathar): Consider using `PhantomInvariantLifetime` when the API
+    /// for that is settled.
+    _ph: PhantomData<fn(&'ll ()) -> &'ll ()>,
 }

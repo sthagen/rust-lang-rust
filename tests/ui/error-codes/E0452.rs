@@ -1,8 +1,4 @@
-#![allow(foo = "")] //~ ERROR E0452
-                    //~| ERROR E0452
-                    //~| ERROR E0452
-                    //~| ERROR E0452
-                    //~| ERROR E0452
-                    //~| ERROR E0452
-fn main() {
-}
+#![allow(foo = "")]
+//~^ ERROR malformed
+
+fn main() {}

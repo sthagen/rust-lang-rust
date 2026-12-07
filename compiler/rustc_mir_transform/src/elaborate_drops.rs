@@ -52,9 +52,7 @@ impl<'tcx> crate::MirPass<'tcx> for ElaborateDrops {
     #[instrument(level = "trace", skip(self, tcx, body))]
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!("elaborate_drops({:?} @ {:?})", body.source, body.span);
-        // FIXME(#132279): This is used during the phase transition from analysis
-        // to runtime, so we have to manually specify the correct typing mode.
-        let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
+        let typing_env = body.typing_env(tcx);
         // For types that do not need dropping, the behaviour is trivial. So we only need to track
         // init/uninit for types that do need dropping.
         let move_data = MoveData::gather_moves(body, tcx, |ty| ty.needs_drop(tcx, typing_env));
@@ -106,7 +104,7 @@ fn compute_dead_unwinds<'a, 'tcx>(
     let mut dead_unwinds = DenseBitSet::new_empty(body.basic_blocks.len());
     for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
         let TerminatorKind::Drop { place, unwind: UnwindAction::Cleanup(_), .. } =
-            bb_data.terminator().kind
+            bb_data.terminator.kind
         else {
             continue;
         };
@@ -291,7 +289,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
 
     fn collect_drop_flags(&mut self) {
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
-            let terminator = data.terminator();
+            let terminator = &data.terminator;
             let TerminatorKind::Drop { ref place, .. } = terminator.kind else { continue };
 
             let path = self.move_data().rev_lookup.find(place.as_ref());
@@ -338,7 +336,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
     fn elaborate_drops(&mut self) {
         // This function should mirror what `collect_drop_flags` does.
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
-            let terminator = data.terminator();
+            let terminator = &data.terminator;
             let TerminatorKind::Drop { place, target, unwind, replace, drop } = terminator.kind
             else {
                 continue;
@@ -439,7 +437,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
                 target: Some(tgt),
                 unwind: UnwindAction::Cleanup(_),
                 ..
-            } = data.terminator().kind
+            } = data.terminator.kind
             {
                 assert!(!self.patch.is_term_patched(bb));
 
@@ -475,7 +473,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
             for i in 0..(data.statements.len() + 1) {
                 debug!("drop_flag_for_locs: stmt {}", i);
                 if i == data.statements.len() {
-                    match data.terminator().kind {
+                    match data.terminator.kind {
                         TerminatorKind::Drop { .. } => {
                             // drop elaboration should handle that by itself
                             continue;
@@ -508,7 +506,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
                 unwind:
                     UnwindAction::Continue | UnwindAction::Unreachable | UnwindAction::Terminate(_),
                 ..
-            } = data.terminator().kind
+            } = data.terminator.kind
             {
                 assert!(!self.patch.is_term_patched(bb));
 

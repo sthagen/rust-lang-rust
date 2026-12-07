@@ -1150,9 +1150,9 @@ impl File {
         self.inner.file_attr().map(Metadata)
     }
 
-    /// Creates a new `File` instance that shares the same underlying file handle
-    /// as the existing `File` instance. Reads, writes, and seeks will affect
-    /// both `File` instances simultaneously.
+    /// Creates a new `File` instance with a different OS handle referring to
+    /// the same underlying system resource as the existing `File` instance.
+    /// Reads, writes, and seeks will affect both `File` instances simultaneously.
     ///
     /// # Examples
     ///
@@ -2035,16 +2035,14 @@ impl OpenOptions {
 
     /// Sets the option for the append mode.
     ///
-    /// This option, when true, means that writes will append to a file instead
-    /// of overwriting previous contents.
-    /// Note that setting `.write(true).append(true)` has the same effect as
-    /// setting only `.append(true)`.
+    /// This option, when true, means that writes will append to a file instead of overwriting
+    /// previous contents. The `write` setting is ignored when `append` is true, i.e.,
+    /// `.write(true).append(true).open(...)` has the same effect as `.append(true).open(...)`.
     ///
     /// Append mode guarantees that writes will be positioned at the current end of file,
     /// even when there are other processes or threads appending to the same file. This is
-    /// unlike <code>[seek]\([SeekFrom]::[End]\(0))</code> followed by `write()`, which
-    /// has a race between seeking and writing during which another writer can write, with
-    /// our `write()` overwriting their data.
+    /// a race-free version of <code>[seek]\([SeekFrom]::[End]\(0))</code> followed by `write()`,
+    /// working correctly even if there are concurrent writers.
     ///
     /// Keep in mind that this does not necessarily guarantee that data appended by
     /// different processes or threads does not interleave. The amount of data accepted a
@@ -2169,6 +2167,38 @@ impl OpenOptions {
         self
     }
 
+    /// Sets the option for *not* following symlinks when opening a file.
+    ///
+    /// If this option is set, then opening the file will fail if the file is a symlink.
+    /// This only affects the last component of the path; directory symlinks earlier in the path
+    /// will still behave as usual.
+    ///
+    /// # Platform-specific behavior
+    ///
+    /// On supported systems (including Windows and some UNIX-based OSes), this check will happen
+    /// atomically as part of filename resolution. Specifically, on UNIX this is implemented via the
+    /// `O_NOFOLLOW` flag, and on Windows via the `FILE_FLAG_OPEN_REPARSE_POINT` flag followed by a
+    /// symlink check after the file got opened.
+    ///
+    /// When that is not supported, the check will be done before opening the file. In the latter
+    /// case, no [TOCTOU] guarantees are made.
+    ///
+    /// [TOCTOU]: self#time-of-check-to-time-of-use-toctou
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// #![feature(open_options_nofollow)]
+    /// use std::fs::OpenOptions;
+    ///
+    /// let file = OpenOptions::new().read(true).nofollow(true).open("foo.txt");
+    /// ```
+    #[unstable(feature = "open_options_nofollow", issue = "166352")]
+    pub fn nofollow(&mut self, nofollow: bool) -> &mut Self {
+        self.0.nofollow(nofollow);
+        self
+    }
+
     /// Opens a file at `path` with the options specified by `self`.
     ///
     /// # Errors
@@ -2257,10 +2287,9 @@ impl Metadata {
         FileType(self.0.file_type())
     }
 
-    /// Returns `true` if this metadata is for a directory. The
-    /// result is mutually exclusive to the result of
-    /// [`Metadata::is_file`], and will be false for symlink metadata
-    /// obtained from [`symlink_metadata`].
+    /// Returns `true` if this metadata is for a directory. The result is mutually exclusive to the
+    /// result of [`Metadata::is_file`] and [`Metadata::is_symlink`] (i.e., at most one of these
+    /// three methods returns `true`).
     ///
     /// # Examples
     ///
@@ -2280,10 +2309,9 @@ impl Metadata {
         self.file_type().is_dir()
     }
 
-    /// Returns `true` if this metadata is for a regular file. The
-    /// result is mutually exclusive to the result of
-    /// [`Metadata::is_dir`], and will be false for symlink metadata
-    /// obtained from [`symlink_metadata`].
+    /// Returns `true` if this metadata is for a regular file. The result is mutually exclusive to
+    /// the result of [`Metadata::is_dir`] and [`Metadata::is_symlink`] (i.e., at most one of these
+    /// three methods returns `true`).
     ///
     /// When the goal is simply to read from (or write to) the source, the most
     /// reliable way to test the source can be read (or written to) is to open
@@ -2797,6 +2825,20 @@ impl AsInner<fs_imp::FilePermissions> for Permissions {
     }
 }
 
+impl ReadDir {
+    /// Returns a handle for the directory this `ReadDir` is reading.
+    ///
+    /// Whenever possible, the new handle will be created in a race-free manner from the underlying
+    /// handle used by `ReadDir`. However, this may fall back to opening a new handle based on the
+    /// path, which is subject to race conditions if the file system has changed since the `ReadDir`
+    /// was created.
+    // FIXME: before stabilization, ensure that we have a race-free implementation on Windows!
+    #[unstable(feature = "dirfd", issue = "120426")]
+    pub fn dir(&self) -> io::Result<Dir> {
+        self.0.dir().map(|d| Dir { inner: d })
+    }
+}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
@@ -2853,11 +2895,14 @@ impl DirEntry {
     ///
     /// On Windows this function is cheap to call (no extra system calls
     /// needed), but on Unix platforms this function is the equivalent of
-    /// calling `symlink_metadata` on the path.
+    /// calling `symlink_metadata` on the path. In that case, if the file has been renamed or
+    /// replaced since the `DirEntry` was created, this can fail or return the metadata of a
+    /// different file!
     ///
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::fs;
     ///
     /// if let Ok(entries) = fs::read_dir(".") {
@@ -2886,13 +2931,16 @@ impl DirEntry {
     ///
     /// # Platform-specific behavior
     ///
-    /// On Windows and most Unix platforms this function is free (no extra
-    /// system calls needed), but some Unix platforms may require the equivalent
-    /// call to `symlink_metadata` to learn about the target file type.
+    /// On Windows and most Unix platforms and file systems this function is free (no extra
+    /// system calls needed), but some Unix platforms or file systems may require the equivalent of
+    /// calling `symlink_metadata` to learn about the target file type. In that case, if the file
+    /// has been renamed or replaced since the `DirEntry` was created, this can fail or return the
+    /// file type of a different file!
     ///
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::fs;
     ///
     /// if let Ok(entries) = fs::read_dir(".") {
@@ -2926,6 +2974,7 @@ impl DirEntry {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::fs;
     ///
     /// if let Ok(entries) = fs::read_dir(".") {
@@ -2969,6 +3018,9 @@ impl AsInner<fs_imp::DirEntry> for DirEntry {
 /// This function currently corresponds to the `unlink` function on Unix.
 /// On Windows, `DeleteFile` is used or `CreateFileW` and `SetInformationByHandle` for readonly files.
 /// Note that, this [may change in the future][changes].
+///
+/// On Windows, symbolic links to directories cannot currently be removed with this function.
+/// Use [`remove_dir`] for that purpose.
 ///
 /// [changes]: io#platform-specific-behavior
 ///
@@ -3038,7 +3090,7 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 ///     Ok(())
 /// }
 /// ```
-#[doc(alias = "stat")]
+#[doc(alias = "stat", alias = "GetFileAttributes", alias = "GetFileAttributesEx")]
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "fs_metadata")]
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
@@ -3079,7 +3131,7 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 ///     Ok(())
 /// }
 /// ```
-#[doc(alias = "lstat")]
+#[doc(alias = "lstat", alias = "GetFileAttributes", alias = "GetFileAttributesEx")]
 #[stable(feature = "symlink_metadata", since = "1.1.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "fs_symlink_metadata")]
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
@@ -3133,6 +3185,76 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 #[cfg_attr(not(test), rustc_diagnostic_item = "fs_rename")]
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     fs_imp::rename(from.as_ref(), to.as_ref())
+}
+
+/// Renames a file or directory to a new name, returning [`AlreadyExists`] if `to` already
+/// exists.
+///
+/// Unlike [`fs::rename`], the destination is never overwritten. The check happens as part of the
+/// same operation, which avoids check-then-rename races.
+///
+/// If the system crashes in the middle, it may be possible to end up with both copies of the file
+/// existing, but it should not be possible to end up with zero copies, or with a half-written file.
+///
+/// This will not work if the new name is on a different mount point.
+///
+/// # Platform-specific behavior
+///
+/// This function currently corresponds to:
+///
+/// * [renameat2] with `RENAME_NOREPLACE` on Linux and Android
+/// * `renamex_np` with `RENAME_EXCL` on Apple platforms
+/// * [MoveFileExW] without the `MOVEFILE_REPLACE_EXISTING` flag, with a fallback to
+///   `SetFileInformationByHandle`, on Windows
+/// * `link` followed by `unlink` on other Unix platforms and on WASI
+/// * Otherwise, this function returns [`Unsupported`]
+///
+/// The `link` and `unlink` fallback is also used at runtime on Linux, Android and Apple platforms
+/// when the kernel or the filesystem does not support the flag, so which of these applies can
+/// differ between filesystems on the same machine.
+///
+/// Note that, this [may change in the future][changes].
+///
+/// [changes]: io#platform-specific-behavior
+/// [renameat2]: https://man7.org/linux/man-pages/man2/renameat2.2.html
+/// [MoveFileExW]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw
+/// [`AlreadyExists`]: crate::io::ErrorKind::AlreadyExists
+/// [`Unsupported`]: crate::io::ErrorKind::Unsupported
+/// [`fs::rename`]: crate::fs::rename
+///
+/// # Errors
+///
+/// This function will return an error in the following situations, but is not
+/// limited to just these cases:
+///
+/// * `from` does not exist.
+/// * The user lacks permissions to view contents.
+/// * `from` and `to` are on separate filesystems.
+/// * `to` already exists.
+/// * The platform does not support this operation.
+///
+/// # Examples
+///
+/// ```no_run
+/// #![feature(rename_noreplace)]
+/// use std::fs;
+/// use std::io::ErrorKind;
+///
+/// fn main() -> std::io::Result<()> {
+///     // Renames a.txt to b.txt, b.txt does not exist yet.
+///     fs::rename_noreplace("a.txt", "b.txt")?;
+///
+///     // b.txt exists now, so this fails instead of silently overwriting it.
+///     let err = fs::rename_noreplace("c.txt", "b.txt").unwrap_err();
+///     assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+///     Ok(())
+/// }
+/// ```
+#[doc(alias = "renameat2", alias = "renamex_np", alias = "MoveFileEx", alias = "RENAME_NOREPLACE")]
+#[unstable(feature = "rename_noreplace", issue = "161427")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "fs_rename_noreplace")]
+pub fn rename_noreplace<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
+    fs_imp::rename_noreplace(from.as_ref(), to.as_ref())
 }
 
 /// Copies the contents of one file to another. This function will also
@@ -3191,6 +3313,7 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> 
 /// }
 /// ```
 #[doc(alias = "cp")]
+#[doc(alias = "copy_file_range")]
 #[doc(alias = "CopyFile", alias = "CopyFileEx")]
 #[doc(alias = "fclonefileat", alias = "fcopyfile")]
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -3440,6 +3563,7 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 ///     Ok(())
 /// }
 /// ```
+#[doc(alias = "mkdir", alias = "CreateDirectory")]
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "fs_create_dir_all")]
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
@@ -3457,6 +3581,9 @@ pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// This function currently corresponds to the `rmdir` function on Unix
 /// and the `RemoveDirectory` function on Windows.
 /// Note that, this [may change in the future][changes].
+///
+/// On Windows, this can also be used to remove symbolic links to directories.
+/// On Unix, [`remove_file`] must be used for that purpose.
 ///
 /// [changes]: io#platform-specific-behavior
 ///
@@ -3496,7 +3623,9 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// carefully!
 ///
 /// This function does **not** follow symbolic links and it will simply remove the
-/// symbolic link itself.
+/// symbolic link itself. If `path` itself is a symbolic link to a directory, it will get
+/// removed. If it is a symbolic link to a file, behavior is platform-specific:
+/// currently, it will get removed on Unix-like systems but not on Windows.
 ///
 /// # Platform-specific behavior
 ///
@@ -3552,6 +3681,7 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 ///     Ok(())
 /// }
 /// ```
+#[doc(alias = "rm")]
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "fs_remove_dir_all")]
 pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
@@ -3700,12 +3830,12 @@ pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> io::Result
 /// # Platform-specific behavior
 ///
 /// This function currently corresponds to the following underlying operations:
-/// * Android: returns [`Unsupported`] on all files.
-/// * Linux, BSD-based platforms, QNX, NTO: `fchmodat` with `AT_SYMLINK_NOFOLLOW`.
+/// * Unix: whenever possible, we use `fchmodat` with `AT_SYMLINK_NOFOLLOW`.
+///   This should work on Linux (except for Android), BSD-based platforms, QNX, NTO, and NuttX.
 ///   If that is not supported, we fall back to:
 ///   * Unix-based platforms with symlinks: `open` with `O_NOFOLLOW` followed by
-///   [`fs::set_permissions`].
-///   * Unix-based platforms without symlinks: `open` followed by [`fs::set_permissions`].
+///   [`File::set_permissions`].
+///   * Unix-based platforms without symlinks: `open` followed by [`File::set_permissions`].
 /// * Windows: `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` followed
 ///   by `SetFileInformationByHandle`.
 ///
@@ -3821,6 +3951,11 @@ impl DirBuilder {
             return Ok(());
         }
 
+        // For certain platforms, a path like "/tmp/foo/.", while the "/tmp" directory exists,
+        // the mkdir function may produce a `NotFound` error on that path instead of succeeding
+        // due to viewing the "foo" and "." as two separate missing components.
+        // See https://github.com/rust-lang/rust/issues/162243
+        let path = path.components().as_path();
         let ancestors = path.ancestors();
         let mut uncreated_dirs = 0;
 

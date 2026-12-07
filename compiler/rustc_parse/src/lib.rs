@@ -1,7 +1,6 @@
 //! The main parser interface.
 
 // tidy-alphabetical-start
-#![cfg_attr(bootstrap, feature(debug_closure_helpers))]
 #![cfg_attr(test, feature(iter_order_by))]
 #![feature(default_field_values)]
 #![feature(deref_patterns)]
@@ -18,7 +17,6 @@ use rustc_ast::token;
 use rustc_ast::tokenstream::{DelimSpacing, DelimSpan, Spacing, TokenStream, TokenTree};
 use rustc_ast_pretty::pprust;
 use rustc_errors::{Diag, FatalError, PResult, pluralize};
-pub use rustc_lexer::UNICODE_VERSION;
 use rustc_session::parse::ParseSess;
 use rustc_span::edit_distance::find_best_match_for_name;
 use rustc_span::source_map::SourceMap;
@@ -35,44 +33,6 @@ use crate::lexer::StripTokens;
 pub mod lexer;
 
 mod diagnostics;
-
-// Make sure that the Unicode version of the dependencies is the same.
-const _: () = {
-    let rustc_lexer = rustc_lexer::UNICODE_VERSION;
-    let rustc_span = rustc_span::UNICODE_VERSION;
-    let normalization = unicode_normalization::UNICODE_VERSION;
-    let width = unicode_width::UNICODE_VERSION;
-
-    if rustc_lexer.0 != rustc_span.0
-        || rustc_lexer.1 != rustc_span.1
-        || rustc_lexer.2 != rustc_span.2
-    {
-        panic!(
-            "rustc_lexer and rustc_span must use the same Unicode version, \
-            `rustc_lexer::UNICODE_VERSION` and `rustc_span::UNICODE_VERSION` are \
-            different."
-        );
-    }
-
-    if rustc_lexer.0 != normalization.0
-        || rustc_lexer.1 != normalization.1
-        || rustc_lexer.2 != normalization.2
-    {
-        panic!(
-            "rustc_lexer and unicode-normalization must use the same Unicode version, \
-            `rustc_lexer::UNICODE_VERSION` and `unicode_normalization::UNICODE_VERSION` are \
-            different."
-        );
-    }
-
-    if rustc_lexer.0 != width.0 || rustc_lexer.1 != width.1 || rustc_lexer.2 != width.2 {
-        panic!(
-            "rustc_lexer and unicode-width must use the same Unicode version, \
-            `rustc_lexer::UNICODE_VERSION` and `unicode_width::UNICODE_VERSION` are \
-            different."
-        );
-    }
-};
 
 // Unwrap the result if `Ok`, otherwise emit the diagnostics and abort.
 pub fn unwrap_or_emit_fatal<T>(expr: Result<T, Vec<Diag<'_>>>) -> T {
@@ -325,7 +285,7 @@ fn fake_token_stream_for_file_mod(
 
     let mut wrapper_tts = Vec::new();
     for attr in item.attrs.iter().filter(|attr| attr.style == ast::AttrStyle::Outer) {
-        wrapper_tts.extend(attr.token_trees());
+        attr.append_token_trees_to(&mut wrapper_tts);
     }
     wrapper_tts.extend(lex_token_trees_for_span(psess, item.span)?);
     let Some(TokenTree::Token(semi, _)) = wrapper_tts.pop() else {

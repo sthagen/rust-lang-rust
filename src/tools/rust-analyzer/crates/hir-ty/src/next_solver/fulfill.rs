@@ -1,6 +1,6 @@
 //! Fulfill loop for next-solver.
 
-use std::ops::ControlFlow;
+use std::{mem, ops::ControlFlow};
 
 use rustc_hash::FxHashSet;
 use rustc_next_trait_solver::{
@@ -93,7 +93,6 @@ impl<'db> ObligationStorage<'db> {
             // we get all obligations involved in the overflow. We pretty much check: if
             // we were to do another step of `try_evaluate_obligations`, which goals would
             // change.
-            // FIXME: <https://github.com/Gankra/thin-vec/pull/66> is merged, this can be removed.
             self.overflowed.extend(
                 self.pending
                     .extract_if(.., |(o, stalled_on)| {
@@ -162,7 +161,8 @@ impl<'db> FulfillmentCtxt<'db> {
         let mut errors = Vec::new();
         loop {
             let mut any_changed = false;
-            self.try_evaluate_obligations_scratch.extend(self.obligations.drain_pending(|_| true));
+            debug_assert!(self.try_evaluate_obligations_scratch.is_empty());
+            mem::swap(&mut self.try_evaluate_obligations_scratch, &mut self.obligations.pending);
             for (mut obligation, stalled_on) in self.try_evaluate_obligations_scratch.drain(..) {
                 if obligation.recursion_depth >= infcx.interner.recursion_limit() {
                     self.obligations.on_fulfillment_overflow(infcx);

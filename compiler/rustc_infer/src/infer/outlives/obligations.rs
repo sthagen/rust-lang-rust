@@ -64,7 +64,7 @@ use rustc_data_structures::undo_log::UndoLogs;
 use rustc_middle::mir::ConstraintCategory;
 use rustc_middle::ty::outlives::{Component, push_outlives_components};
 use rustc_middle::ty::{
-    self, GenericArgKind, GenericArgsRef, PolyTypeOutlivesClause, Region, RegionVid, Ty, TyCtxt,
+    self, GenericArgKind, GenericArgs, PolyTypeOutlivesClause, Region, RegionVid, Ty, TyCtxt,
     TypeVisitableExt, Upcast,
 };
 use rustc_span::bug;
@@ -125,10 +125,10 @@ impl<'tcx> InferCtxt<'tcx> {
         self.sub_regions(origin, r_b, r_a, vis);
     }
 
-    /// Registers that the given region obligation must be resolved
+    /// Registers that the given type outlives constraints must be resolved
     /// from within the scope of `body_id`. These regions are enqueued
     /// and later processed by regionck, when full type information is
-    /// available (see `region_obligations` field for more
+    /// available (see `type_outlives_constraints` field for more
     /// information).
     #[instrument(level = "debug", skip(self))]
     pub fn register_type_outlives_constraint_inner(
@@ -137,23 +137,15 @@ impl<'tcx> InferCtxt<'tcx> {
     ) {
         let mut inner = self.inner.borrow_mut();
         inner.undo_log.push(UndoLog::PushTypeOutlivesConstraint);
-        inner.region_obligations.push(obligation);
+        inner.type_outlives_constraints.push(obligation);
     }
 
-    pub fn register_solver_region_constraint(&self, c: SolverRegionConstraint<'tcx>) {
-        let mut inner = self.inner.borrow_mut();
-
-        let old_constraint = inner.solver_region_constraint_storage.get_constraint();
-        let new_constraint = rustc_type_ir::region_constraint::RegionConstraint::build_and(
-            c,
-            old_constraint.clone(),
-        );
-
-        // FIXME(-Zassumptions-on-binders): This is pretty bad for perf, we don't make incremental
-        // changes to the region constraints, instead we just rewrite the entire thing every time
-        // and store the old version.
-        inner.undo_log.push(UndoLog::OverwriteSolverRegionConstraint { old_constraint });
-        inner.solver_region_constraint_storage.overwrite(new_constraint);
+    pub fn register_solver_region_constraint(
+        &self,
+        c: SolverRegionConstraint<'tcx>,
+        vis: ty::VisibleForLeakCheck,
+    ) {
+        self.inner.borrow_mut().unwrap_region_constraints().register_solver_constraint(c, vis);
     }
 
     pub fn register_type_outlives_constraint(
@@ -198,24 +190,27 @@ impl<'tcx> InferCtxt<'tcx> {
     }
 
     /// Trait queries just want to pass back type obligations "as is"
-    pub fn take_registered_region_obligations(&self) -> Vec<TypeOutlivesConstraint<'tcx>> {
-        assert!(!self.in_snapshot(), "cannot take registered region obligations in a snapshot");
-        std::mem::take(&mut self.inner.borrow_mut().region_obligations)
+    pub fn take_registered_type_outlives_constraints(&self) -> Vec<TypeOutlivesConstraint<'tcx>> {
+        assert!(
+            !self.in_snapshot(),
+            "cannot take registered type outlives constraints in a snapshot"
+        );
+        std::mem::take(&mut self.inner.borrow_mut().type_outlives_constraints)
     }
 
-    pub fn num_registered_region_obligations(&self) -> usize {
-        self.inner.borrow().region_obligations.len()
+    pub fn num_registered_type_outlives_constraints(&self) -> usize {
+        self.inner.borrow().type_outlives_constraints.len()
     }
 
-    pub fn registered_region_obligations_since(
+    pub fn registered_type_outlives_constraints_since(
         &self,
         prev: usize,
     ) -> Vec<TypeOutlivesConstraint<'tcx>> {
-        self.inner.borrow().region_obligations.iter().skip(prev).cloned().collect()
+        self.inner.borrow().type_outlives_constraints.iter().skip(prev).cloned().collect()
     }
 
-    pub fn clone_registered_region_obligations(&self) -> Vec<TypeOutlivesConstraint<'tcx>> {
-        self.inner.borrow().region_obligations.clone()
+    pub fn clone_registered_type_outlives_constraints(&self) -> Vec<TypeOutlivesConstraint<'tcx>> {
+        self.inner.borrow().type_outlives_constraints.clone()
     }
 
     pub fn register_region_assumption(&self, assumption: ty::ArgOutlivesClause<'tcx>) {
@@ -278,28 +273,50 @@ impl<'tcx> InferCtxt<'tcx> {
     ) {
         assert!(self.tcx.assumptions_on_binders());
         assert!(self.next_trait_solver());
+        use LeafRegionConstraint::*;
 
-        let constraint = self.inner.borrow().solver_region_constraint_storage.get_constraint();
+        let solver_constraint = self.get_solver_region_constraint();
+        debug!(?solver_constraint);
+        let region_constraint::RootDestructuredConstraints { constraint, failing_leafs } =
+            region_constraint::destructure_type_outlives_constraints_in_root(
+                self,
+                solver_constraint,
+                &assumptions,
+            );
         debug!(?constraint);
-        let constraint = region_constraint::destructure_type_outlives_constraints_in_root(
-            self,
-            constraint,
-            &assumptions,
-        );
-        debug!(?constraint);
+
+        if constraint.is_false() {
+            match failing_leafs.first() {
+                Some((PlaceholderTyOutlives(_a, _b), span)) => {
+                    self.dcx()
+                        .struct_span_err(
+                            *span,
+                            "unable to satisfy constraints because it cannot be proven",
+                        )
+                        .emit();
+                }
+                Some((AliasTyOutlivesViaEnv(_), span)) => {
+                    self.dcx()
+                        .struct_span_err(
+                            *span,
+                            "unable to satisfy constraints because it cannot be proven",
+                        )
+                        .emit();
+                }
+                _ => {
+                    unreachable!()
+                }
+            }
+        }
 
         // FIXME(-Zassumptions-on-binders): actually implement OR as an  OR
-        for c in constraint.and_constraint.0.into_iter().chain(
-            constraint
-                .or_constraint
-                .0
-                .into_iter()
-                .flat_map(|and_constraint| and_constraint.0.into_iter()),
-        ) {
-            use LeafRegionConstraint::*;
-
+        for (c, span) in constraint
+            .and_constraint
+            .into_iter()
+            .chain(constraint.or_constraint.into_iter().flatten())
+        {
             match c {
-                Ambiguity(span) => {
+                Ambiguity => {
                     self.dcx()
                         .struct_span_err(
                             span,
@@ -307,7 +324,7 @@ impl<'tcx> InferCtxt<'tcx> {
                         )
                         .emit();
                 }
-                RegionOutlives(a, b, span) => {
+                RegionOutlives(a, b) => {
                     let origin = SubregionOrigin::SolverRegionConstraint(span);
                     let category = origin.to_constraint_category();
                     conversion.push_sub_region_constraint(
@@ -322,27 +339,33 @@ impl<'tcx> InferCtxt<'tcx> {
         }
     }
 
-    /// Process the region obligations that must be proven (during
+    /// Process the type outlives constraints that must be proven (during
     /// `regionck`) for the given `body_id`, given information about
     /// the region bounds in scope and so forth.
     ///
-    /// See the `region_obligations` field of `InferCtxt` for some
+    /// See the `type_outlives_constraints` field of `InferCtxt` for some
     /// comments about how this function fits into the overall expected
     /// flow of the inferencer. The key point is that it is
     /// invoked after all type-inference variables have been bound --
     /// right before lexical region resolution.
     #[instrument(level = "debug", skip(self, outlives_env))]
-    pub fn process_registered_region_obligations(&self, outlives_env: &OutlivesEnvironment<'tcx>) {
-        assert!(!self.in_snapshot(), "cannot process registered region obligations in a snapshot");
+    pub fn process_registered_type_outlives_constraints(
+        &self,
+        outlives_env: &OutlivesEnvironment<'tcx>,
+    ) {
+        assert!(
+            !self.in_snapshot(),
+            "cannot process registered type outlives constraints in a snapshot"
+        );
 
         if self.tcx.assumptions_on_binders() {
             self.destructure_solver_region_constraints_for_regionck(outlives_env);
         }
 
-        // Must loop since the process of normalizing may itself register region obligations.
+        // Must loop since the process of normalizing may itself register type outlives constraints.
         for iteration in 0.. {
-            let my_region_obligations = self.take_registered_region_obligations();
-            if my_region_obligations.is_empty() {
+            let my_type_outlives_constraints = self.take_registered_type_outlives_constraints();
+            if my_type_outlives_constraints.is_empty() {
                 break;
             }
 
@@ -351,11 +374,13 @@ impl<'tcx> InferCtxt<'tcx> {
                 // this to a proper error/consider whether we should detect
                 // this somewhere else.
                 bug!(
-                    "unexpected overflowed when processing region obligations: {my_region_obligations:#?}"
+                    "unexpected overflowed when processing type outlives constraints: {my_type_outlives_constraints:#?}"
                 );
             }
 
-            for TypeOutlivesConstraint { sup_type, sub_region, origin } in my_region_obligations {
+            for TypeOutlivesConstraint { sup_type, sub_region, origin } in
+                my_type_outlives_constraints
+            {
                 // `TypeOutlives` is structural, so we should try to opportunistically resolve all
                 // region vids before processing regions, so we have a better chance to match clauses
                 // in our param-env.
@@ -422,7 +447,7 @@ pub struct TypeOutlives<'cx, 'tcx, D>
 where
     D: TypeOutlivesDelegate<'tcx>,
 {
-    // See the comments on `process_registered_region_obligations` for the meaning
+    // See the comments on `process_registered_type_outlives_constraints` for the meaning
     // of these fields.
     delegate: D,
     tcx: TyCtxt<'tcx>,
@@ -683,7 +708,7 @@ where
     #[instrument(level = "debug", skip(self))]
     fn args_must_outlive(
         &mut self,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         origin: infer::SubregionOrigin<'tcx>,
         region: ty::Region<'tcx>,
         opt_variances: Option<&[ty::Variance]>,

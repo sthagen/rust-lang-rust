@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 pub use serde_json::Value as Json;
 use serde_json::{Map, Number, json};
 
-use crate::spec::TargetMetadata;
+use crate::spec::{StdSupport, TargetMetadata};
 
 pub trait ToJson {
     fn to_json(&self) -> Json;
@@ -58,6 +58,12 @@ impl<A: ToJson> ToJson for [A] {
     }
 }
 
+impl<T: ToJson, U: ToJson> ToJson for (T, U) {
+    fn to_json(&self) -> Json {
+        Json::Array(vec![self.0.to_json(), self.1.to_json()])
+    }
+}
+
 impl<A: ToJson> ToJson for Vec<A> {
     fn to_json(&self) -> Json {
         Json::Array(self.iter().map(|elt| elt.to_json()).collect())
@@ -99,6 +105,16 @@ impl ToJson for TargetMetadata {
             "tier": self.tier,
             "host_tools": self.host_tools,
             "std": self.std,
+            "standard_library_support": self.standard_library_support.to_json()
+        })
+    }
+}
+
+impl ToJson for StdSupport {
+    fn to_json(&self) -> Json {
+        json!({
+            "supported": self.supported.to_json(),
+            "default": self.default.to_json(),
         })
     }
 }

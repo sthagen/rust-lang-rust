@@ -16,7 +16,6 @@ use rustc_index::bit_set::DenseBitSet;
 use rustc_lint_defs::builtin::UNCONDITIONAL_PANIC;
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::*;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::layout::{LayoutError, LayoutOf, LayoutOfHelpers, TyAndLayout};
 use rustc_middle::ty::{
     self, ConstInt, GenericArgKind, GenericParamDefKind, ScalarInt, Ty, TyCtxt, TypeVisitableExt,
@@ -182,9 +181,7 @@ impl<'tcx> ty::layout::HasTypingEnv<'tcx> for ConstPropagator<'_, 'tcx> {
 impl<'mir, 'tcx> ConstPropagator<'mir, 'tcx> {
     fn new(body: &'mir Body<'tcx>, tcx: TyCtxt<'tcx>) -> ConstPropagator<'mir, 'tcx> {
         let def_id = body.source.def_id();
-        // FIXME(#132279): This is used during the phase transition from analysis
-        // to runtime, so we have to manually specify the correct typing mode.
-        let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
+        let typing_env = body.typing_env(tcx);
         let can_const_prop = CanConstProp::check(tcx, typing_env, body);
         let ecx = InterpCx::new(tcx, tcx.def_span(def_id), typing_env, DummyMachine);
 
@@ -778,11 +775,11 @@ impl<'tcx> Visitor<'tcx> for ConstPropagator<'_, 'tcx> {
                             let param_def = generics.param_at(index, self.tcx);
 
                             if let GenericParamDefKind::Const { .. } = param_def.kind
-                                && find_attr!(self.tcx, param_def.def_id, RustcPanicsWhenZero)
+                                && find_attr!(self.tcx, param_def.def_id, LintPanicsWhenZero)
                                 && let Some(0) = ct.try_to_target_usize(self.tcx)
                             {
                                 // We managed to figure-out that the value of a
-                                // `#[rustc_panics_when_zero]` const-generic parameter is zero.
+                                // `#[lint::panics_when_zero]` const-generic parameter is zero.
                                 //
                                 // Let's report it as an unconditional panic.
                                 let source_info = self.body.source_info(location);

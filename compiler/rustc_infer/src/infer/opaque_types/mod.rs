@@ -245,15 +245,20 @@ impl<'tcx> InferCtxt<'tcx> {
                     .register(opaque_type_key, ProvisionalHiddenType { ty: hidden_ty, span });
                 if let Some(prev) = prev {
                     goals.extend(
-                        self.at(&ObligationCause::dummy_with_span(span), param_env)
-                            .eq(DefineOpaqueTypes::Yes, prev, hidden_ty)?
-                            .obligations
-                            .into_iter()
-                            .map(|obligation| obligation.as_goal()),
+                        self.eq_raw(
+                            &ObligationCause::dummy_with_span(span),
+                            param_env,
+                            DefineOpaqueTypes::Yes,
+                            prev,
+                            hidden_ty,
+                        )?
+                        .obligations
+                        .into_iter()
+                        .map(|obligation| obligation.as_goal()),
                     );
                 }
             }
-            ty::TypingMode::PostTypeckUntilBorrowck { .. } => {
+            ty::TypingMode::PostTypeckThroughBorrowck { .. } => {
                 let prev = self
                     .inner
                     .borrow_mut()
@@ -275,11 +280,16 @@ impl<'tcx> InferCtxt<'tcx> {
                 });
 
                 goals.extend(
-                    self.at(&ObligationCause::dummy_with_span(span), param_env)
-                        .eq(DefineOpaqueTypes::Yes, hidden_ty, actual)?
-                        .obligations
-                        .into_iter()
-                        .map(|obligation| obligation.as_goal()),
+                    self.eq_raw(
+                        &ObligationCause::dummy_with_span(span),
+                        param_env,
+                        DefineOpaqueTypes::Yes,
+                        hidden_ty,
+                        actual,
+                    )?
+                    .obligations
+                    .into_iter()
+                    .map(|obligation| obligation.as_goal()),
                 );
             }
             mode @ (ty::TypingMode::PostBorrowck { .. }
@@ -296,7 +306,7 @@ impl<'tcx> InferCtxt<'tcx> {
     pub fn add_item_bounds_for_hidden_type(
         &self,
         def_id: DefId,
-        args: ty::GenericArgsRef<'tcx>,
+        args: ty::GenericArgs<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         hidden_ty: Ty<'tcx>,
         goals: &mut Vec<Goal<'tcx, ty::Predicate<'tcx>>>,

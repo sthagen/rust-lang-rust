@@ -1,5 +1,5 @@
 //! Utils that need libc.
-#![allow(dead_code)]
+#![allow(dead_code, unused_macros)]
 
 use std::{fmt, io, time};
 
@@ -15,6 +15,14 @@ pub fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap()
 }
 
+/// Given an `io::Error`, check that is has the right raw OS error.
+macro_rules! assert_os_err {
+    ($res:expr, $pat:pat $(,)?) => {{
+        let err = $res;
+        std::assert_matches!(err.raw_os_error().unwrap(), $pat, "unexpected error: {err:?}")
+    }};
+}
+
 /// Handles the usual libc function that returns `-1` to indicate an error.
 #[track_caller]
 pub fn errno_result<T: From<i8> + Ord>(ret: T) -> io::Result<T> {
@@ -25,10 +33,22 @@ pub fn errno_result<T: From<i8> + Ord>(ret: T) -> io::Result<T> {
         Ordering::Less => panic!("unexpected return value: less than -1"),
     }
 }
+/// Like `errno_result`, but on success nothing is returned so the result must be 0.
+#[track_caller]
+pub fn errno_result0<T: From<i8> + Ord + fmt::Debug>(ret: T) -> io::Result<()> {
+    assert_eq!(errno_result(ret)?, 0i8.into(), "wrong successful result");
+    Ok(())
+}
 /// Check that a function with errno error handling succeeded (i.e., returned 0).
 #[track_caller]
 pub fn errno_check<T: From<i8> + Ord + fmt::Debug>(ret: T) {
-    assert_eq!(errno_result(ret).unwrap(), 0i8.into(), "wrong successful result");
+    errno_result0(ret).unwrap()
+}
+/// Check that a function with errno error handling returned the right error.
+macro_rules! errno_check_err {
+    ($res:expr, $pat:pat $(,)?) => {
+        assert_os_err!(libc_utils::errno_result($res).unwrap_err(), $pat)
+    };
 }
 
 /// Invoke the `read` function until `buf` is full. `retry` contols the behavior on EAGAIN.
@@ -43,25 +63,29 @@ pub unsafe fn read_exact_generic(
     assert!(count > 0);
     let mut read_so_far = 0;
     while read_so_far < count {
-        let res = read(buf.add(read_so_far), count - read_so_far);
-        if res < 0 {
-            if let RetryAfter(duration) = retry {
-                if errno() == libc::EAGAIN {
-                    // Emulate blocking behavior by sleeping a bit and then trying again.
-                    std::thread::sleep(duration);
-                    continue;
+        match errno_result(read(buf.add(read_so_far), count - read_so_far)) {
+            Err(err) => {
+                if let RetryAfter(duration) = retry {
+                    if err.raw_os_error().unwrap() == libc::EAGAIN {
+                        // Emulate blocking behavior by sleeping a bit and then trying again.
+                        std::thread::sleep(duration);
+                        continue;
+                    }
                 }
+                return Err(err);
             }
-            return Err(io::Error::last_os_error());
+            Ok(res) => {
+                if res == 0 {
+                    // We expected more data but got EOF.
+                    panic!(
+                        "could not fill buffer with {count} bytes: EOF received after {read_so_far} bytes"
+                    );
+                }
+                read_so_far += res as libc::size_t;
+            }
         }
-        if res == 0 {
-            // We expected more data but got EOF.
-            panic!(
-                "could not fill buffer with {count} bytes: EOF received after {read_so_far} bytes"
-            );
-        }
-        read_so_far += res as libc::size_t;
     }
+    assert!(read_so_far == count);
     Ok(())
 }
 
@@ -91,6 +115,24 @@ pub fn read_partial(fd: libc::c_int, buf: &mut [u8]) -> io::Result<(&mut [u8], &
     Ok(buf.split_at_mut(res as usize))
 }
 
+/// Read `fd` until EOF, return the data.
+pub fn read_to_end(fd: libc::c_int) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    loop {
+        // Make sure we have at least 32 bytes of spare capacity (`Vec` is smart about avoid too
+        // frequent reallocations).
+        buf.reserve(32);
+        // Read into spare capacity.
+        let spare = buf.spare_capacity_mut();
+        let res = errno_result(unsafe { libc::read(fd, spare.as_mut_ptr().cast(), spare.len()) })?;
+        if res == 0 {
+            // EOF has been reached.
+            return Ok(buf);
+        }
+        unsafe { buf.set_len(buf.len() + res as usize) };
+    }
+}
+
 /// Invoke the `write` function until `buf` is full. `retry` controls the behavior on EAGAIN.
 pub unsafe fn write_all_generic(
     buf: *const libc::c_void,
@@ -101,20 +143,24 @@ pub unsafe fn write_all_generic(
     assert!(count > 0);
     let mut written_so_far = 0;
     while written_so_far < count {
-        let res = write(buf.add(written_so_far), count - written_so_far);
-        if res < 0 {
-            if let RetryAfter(duration) = retry {
-                if errno() == libc::EAGAIN {
-                    // Emulate blocking behavior by sleeping a bit and then trying again.
-                    std::thread::sleep(duration);
-                    continue;
+        match errno_result(write(buf.add(written_so_far), count - written_so_far)) {
+            Err(err) => {
+                if let RetryAfter(duration) = retry {
+                    if err.raw_os_error().unwrap() == libc::EAGAIN {
+                        // Emulate blocking behavior by sleeping a bit and then trying again.
+                        std::thread::sleep(duration);
+                        continue;
+                    }
                 }
+                return Err(err);
             }
-            return Err(io::Error::last_os_error());
+            Ok(res) => {
+                // Apparently a return value of 0 is just a short write, nothing special (unlike reads).
+                written_so_far += res as libc::size_t;
+            }
         }
-        // Apparently a return value of 0 is just a short write, nothing special (unlike reads).
-        written_so_far += res as libc::size_t;
     }
+    assert!(written_so_far == count);
     return Ok(());
 }
 
@@ -152,8 +198,7 @@ pub mod epoll {
             events: event.events.cast_unsigned(),
             u64: event.data.try_into().unwrap(),
         };
-        let ret = errno_result(unsafe { libc::epoll_ctl(epfd, op, fd, &raw mut event) })?;
-        assert_eq!(ret, 0);
+        errno_result0(unsafe { libc::epoll_ctl(epfd, op, fd, &raw mut event) })?;
         Ok(())
     }
 
@@ -289,22 +334,20 @@ pub mod net {
         }
     }
 
-    /// Create an IPv4 TCP socket which listens on a random port at the localhost address.
-    /// Returns the socket file descriptor and the actual socket address the socket is listening on.
-    pub fn make_listener_ipv4() -> io::Result<(libc::c_int, libc::sockaddr_in)> {
-        let sockfd = unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))? };
+    /// Create an IPv4 socket of type `socket_type` which is bound to a random port on the local interface.
+    /// Returns the socket file descriptor and the actual socket address the socket is bound to.
+    pub fn make_local_ipv4(
+        socket_type: libc::c_int,
+    ) -> io::Result<(libc::c_int, libc::sockaddr_in)> {
+        let sockfd = unsafe { errno_result(libc::socket(libc::AF_INET, socket_type, 0))? };
         // Turn address into socket address with a random free port.
         let addr = sock_addr_ipv4(IPV4_LOCALHOST, 0);
         unsafe {
-            errno_result(libc::bind(
+            errno_result0(libc::bind(
                 sockfd,
                 (&addr as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
                 size_of::<libc::sockaddr_in>() as libc::socklen_t,
             ))?;
-        }
-
-        unsafe {
-            errno_result(libc::listen(sockfd, 16))?;
         }
 
         // Retrieve actual listener address because we used a randomized port.
@@ -314,28 +357,44 @@ pub mod net {
         Ok((sockfd, addr_with_port))
     }
 
-    /// Create an IPv6 TCP socket which listens on a random port at the localhost address.
+    /// Create an IPv4 TCP socket which listens on a random port at the localhost address.
     /// Returns the socket file descriptor and the actual socket address the socket is listening on.
-    pub fn make_listener_ipv6() -> io::Result<(libc::c_int, libc::sockaddr_in6)> {
-        let sockfd = unsafe { errno_result(libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0))? };
+    pub fn make_tcp_listener_ipv4() -> io::Result<(libc::c_int, libc::sockaddr_in)> {
+        let (sockfd, addr_with_port) = make_local_ipv4(libc::SOCK_STREAM)?;
+
+        unsafe { errno_result0(libc::listen(sockfd, 16))? };
+
+        Ok((sockfd, addr_with_port))
+    }
+
+    /// Create an IPv6 socket of type `socket_type` which is bound to a random port on the local interface.
+    /// Returns the socket file descriptor and the actual socket address the socket is bound to.
+    pub fn make_local_ipv6(
+        socket_type: libc::c_int,
+    ) -> io::Result<(libc::c_int, libc::sockaddr_in6)> {
+        let sockfd = unsafe { errno_result(libc::socket(libc::AF_INET6, socket_type, 0))? };
         // Turn address into socket address with a random free port.
         let addr = sock_addr_ipv6(IPV6_LOCALHOST, 0);
         unsafe {
-            errno_result(libc::bind(
+            errno_result0(libc::bind(
                 sockfd,
                 (&addr as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
                 size_of::<libc::sockaddr_in6>() as libc::socklen_t,
             ))?;
         }
 
-        unsafe {
-            errno_result(libc::listen(sockfd, 16))?;
-        }
-
         // Retrieve actual listener address because we used a randomized port.
         let (_, addr_with_port) =
             sockname_ipv6(|storage, len| unsafe { libc::getsockname(sockfd, storage, len) })?;
 
+        Ok((sockfd, addr_with_port))
+    }
+
+    /// Create an IPv6 TCP socket which listens on a random port at the localhost address.
+    /// Returns the socket file descriptor and the actual socket address the socket is listening on.
+    pub fn make_tcp_listener_ipv6() -> io::Result<(libc::c_int, libc::sockaddr_in6)> {
+        let (sockfd, addr_with_port) = make_local_ipv6(libc::SOCK_STREAM)?;
+        unsafe { errno_result0(libc::listen(sockfd, 16))? };
         Ok((sockfd, addr_with_port))
     }
 
@@ -352,24 +411,24 @@ pub mod net {
     /// Connect the socket to the specified IPv4 address.
     pub fn connect_ipv4(sockfd: libc::c_int, addr: libc::sockaddr_in) -> io::Result<()> {
         unsafe {
-            errno_result(libc::connect(
+            errno_result0(libc::connect(
                 sockfd,
                 (&addr as *const libc::sockaddr_in).cast(),
                 size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ))?;
-        }
+            ))?
+        };
         Ok(())
     }
 
     /// Connect the socket to the specified IPv6 address.
     pub fn connect_ipv6(sockfd: libc::c_int, addr: libc::sockaddr_in6) -> io::Result<()> {
         unsafe {
-            errno_result(libc::connect(
+            errno_result0(libc::connect(
                 sockfd,
                 (&addr as *const libc::sockaddr_in6).cast(),
                 size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            ))?;
-        }
+            ))?
+        };
         Ok(())
     }
 
@@ -386,7 +445,7 @@ pub mod net {
     ) -> io::Result<()> {
         let option_len = size_of::<T>() as libc::socklen_t;
 
-        errno_result(unsafe {
+        errno_result0(unsafe {
             libc::setsockopt(
                 sockfd,
                 level,
@@ -412,7 +471,7 @@ pub mod net {
         let mut option_len = size_of::<T>() as libc::socklen_t;
         let provided_len = option_len;
 
-        errno_result(unsafe {
+        errno_result0(unsafe {
             libc::getsockopt(
                 sockfd,
                 level,
@@ -430,9 +489,10 @@ pub mod net {
     /// Wraps a call to a platform function that returns an IPv4 socket address.
     /// Returns a tuple containing the actual return value of the performed
     /// syscall and the written address of it.
-    pub fn sockname_ipv4<F>(f: F) -> io::Result<(libc::c_int, libc::sockaddr_in)>
+    pub fn sockname_ipv4<F, V>(f: F) -> io::Result<(V, libc::sockaddr_in)>
     where
-        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int,
+        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> V,
+        V: From<i8> + Ord,
     {
         let (result, addr) = sockname(f)?;
         let LibcSocketAddr::V4(addr) = addr else { panic!("expected IPv4 address") };
@@ -443,9 +503,10 @@ pub mod net {
     /// Wraps a call to a platform function that returns an IPv6 socket address.
     /// Returns a tuple containing the actual return value of the performed
     /// syscall and the written address of it.
-    pub fn sockname_ipv6<F>(f: F) -> io::Result<(libc::c_int, libc::sockaddr_in6)>
+    pub fn sockname_ipv6<F, V>(f: F) -> io::Result<(V, libc::sockaddr_in6)>
     where
-        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int,
+        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> V,
+        V: From<i8> + Ord,
     {
         let (result, addr) = sockname(f)?;
         let LibcSocketAddr::V6(addr) = addr else { panic!("expected IPv6 address") };
@@ -463,9 +524,10 @@ pub mod net {
     /// standard library implementation.
     /// Returns a tuple containing the actual return value of the performed
     /// syscall and the written address of it.
-    fn sockname<F>(f: F) -> io::Result<(libc::c_int, LibcSocketAddr)>
+    fn sockname<F, V>(f: F) -> io::Result<(V, LibcSocketAddr)>
     where
-        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int,
+        F: FnOnce(*mut libc::sockaddr, *mut libc::socklen_t) -> V,
+        V: From<i8> + Ord,
     {
         let mut storage = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
         let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;

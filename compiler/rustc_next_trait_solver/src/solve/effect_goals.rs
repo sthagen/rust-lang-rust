@@ -9,7 +9,7 @@ use rustc_type_ir::solve::{
     AliasBoundKind, NoSolutionOrRerunNonErased, QueryResultOrRerunNonErased, RerunNonErased,
     SizedTraitKind,
 };
-use rustc_type_ir::{self as ty, Interner, Unnormalized, elaborate};
+use rustc_type_ir::{self as ty, CallerBoundsIterator, Interner, Unnormalized, elaborate};
 use tracing::instrument;
 
 use super::assembly::{Candidate, structural_traits};
@@ -38,7 +38,17 @@ where
     fn trait_def_id(self, _: I) -> I::TraitId {
         self.def_id()
     }
-
+    fn non_fast_rejected_caller_bounds(
+        ecx: &mut EvalCtxt<'_, D>,
+        goal: Goal<I, Self>,
+    ) -> impl Iterator<Item = ty::Binder<I, ty::ClauseKind<I>>> {
+        goal.param_env.caller_bounds().non_trait_clauses().iter().filter_map(move |assumption| {
+            match Self::fast_reject_assumption(ecx, goal, assumption) {
+                Ok(()) => Some(assumption.kind()),
+                Err(NoSolution) => None,
+            }
+        })
+    }
     fn fast_reject_assumption(
         ecx: &mut EvalCtxt<'_, D>,
         goal: Goal<I, Self>,
@@ -61,10 +71,16 @@ where
     fn match_assumption(
         ecx: &mut EvalCtxt<'_, D>,
         goal: Goal<I, Self>,
-        assumption: I::Clause,
+        assumption: ty::Binder<I, ty::ClauseKind<I>>,
         then: impl FnOnce(&mut EvalCtxt<'_, D>) -> QueryResultOrRerunNonErased<I>,
     ) -> QueryResultOrRerunNonErased<I> {
-        let host_clause = assumption.as_host_effect_clause().unwrap();
+        let host_clause = assumption
+            .map_bound(|i| match i {
+                ty::ClauseKind::HostEffect(h) => Some(h),
+                _ => None,
+            })
+            .transpose()
+            .unwrap();
 
         let assumption_trait_pred = ecx.instantiate_binder_with_infer(host_clause);
         ecx.eq(goal.param_env, goal.predicate.trait_ref, assumption_trait_pred.trait_ref)?;
@@ -142,20 +158,6 @@ where
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
         let cx = ecx.cx();
 
-        let impl_trait_ref = cx.impl_trait_ref(impl_def_id);
-        if !DeepRejectCtxt::relate_rigid_infer(ecx.cx())
-            .args_may_unify(goal_trait_ref.args, impl_trait_ref.skip_binder().args)
-        {
-            return Err(NoSolution.into());
-        }
-
-        // For every `default impl`, there's always a non-default `impl` that will *also* apply.
-        // There's no reason to register a candidate for this impl, since it is *not* proof that
-        // the trait goal holds.
-        if cx.impl_is_default(impl_def_id) {
-            return Err(NoSolution.into());
-        }
-
         match cx.impl_polarity(impl_def_id) {
             ty::ImplPolarity::Negative => return Err(NoSolution.into()),
             ty::ImplPolarity::Positive => (),
@@ -167,7 +169,7 @@ where
 
         ecx.probe_trait_candidate(CandidateSource::Impl(impl_def_id)).enter(|ecx| {
             let impl_args = ecx.fresh_args_for_item(impl_def_id.into());
-            ecx.record_impl_args(impl_args);
+            let impl_trait_ref = cx.impl_trait_ref(impl_def_id);
             let impl_trait_ref = impl_trait_ref.instantiate(cx, impl_args).skip_norm_wip();
 
             ecx.eq(goal.param_env, goal_trait_ref, impl_trait_ref)?;
@@ -292,6 +294,20 @@ where
         unimplemented!("Fn* are not yet const")
     }
 
+    fn consider_builtin_fn_addr_trait_candidate(
+        _ecx: &mut EvalCtxt<'_, D>,
+        _goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
+        unimplemented!("Fn* are not yet const")
+    }
+
+    fn consider_builtin_fn_static_trait_candidate(
+        _ecx: &mut EvalCtxt<'_, D>,
+        _goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
+        unimplemented!("Fn* are not yet const")
+    }
+
     #[instrument(level = "trace", skip_all, ret)]
     fn consider_builtin_fn_trait_candidates(
         ecx: &mut EvalCtxt<'_, D>,
@@ -339,7 +355,6 @@ where
             pred,
             requirements,
         )
-        .map_err(Into::into)
     }
 
     fn consider_builtin_async_fn_trait_candidates(
@@ -486,7 +501,7 @@ where
         let (_, proven_via) = self.probe(|_| ProbeKind::ShadowedEnvProbing).enter(|ecx| {
             let trait_goal: Goal<I, ty::TraitClause<I>> =
                 goal.with(ecx.cx(), goal.predicate.trait_ref);
-            ecx.compute_trait_goal(trait_goal).map_err(Into::into)
+            ecx.compute_trait_goal(trait_goal)
         })?;
         self.assemble_and_merge_candidates(
             proven_via,

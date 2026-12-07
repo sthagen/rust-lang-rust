@@ -8,7 +8,6 @@ use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_infer::traits::util::elaborate;
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty, Unnormalized};
 use rustc_span::{Span, Symbol, sym};
 use tracing::instrument;
@@ -377,6 +376,7 @@ impl<'tcx> LateLintPass<'tcx> for UnusedResults {
             },
             hir::ExprKind::AddrOf(..) => Some("borrow"),
             hir::ExprKind::OffsetOf(..) => Some("`offset_of` call"),
+            hir::ExprKind::RawHandle(..) => Some("`raw_handle` call"),
             hir::ExprKind::Unary(..) => Some("unary operation"),
             // The `offset_of` macro wraps its contents inside a `const` block.
             hir::ExprKind::ConstBlock(block) => {

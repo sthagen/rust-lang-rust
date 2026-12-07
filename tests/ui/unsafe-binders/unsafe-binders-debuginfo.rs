@@ -1,7 +1,7 @@
 // This is a regression test for <https://github.com/rust-lang/rust/issues/139462>.
 //@ check-pass
+//@ compile-flags: -Znext-solver
 //@ compile-flags: -Cdebuginfo=2
-//@ ignore-backends: gcc
 #![feature(unsafe_binders)]
 
 use std::unsafe_binder::wrap_binder;

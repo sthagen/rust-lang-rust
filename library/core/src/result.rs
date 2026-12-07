@@ -624,8 +624,44 @@ impl<T, E> Result<T, E> {
         E: [const] Destruct,
     {
         match self {
-            Err(_) => false,
             Ok(x) => f(x),
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` if the result is [`Ok`], or it is [`Err`] and the error value inside of it
+    /// matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(is_ok_err_or)]
+    /// let x: Result<u32, &str> = Ok(2);
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), true);
+    ///
+    /// let x: Result<u32, &str> = Err("not found");
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), false);
+    ///
+    /// let x: Result<u32, &str> = Err("denied");
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), true);
+    ///
+    /// let x: Result<u32, String> = Err("ownership".to_string());
+    /// assert_eq!(x.as_ref().is_ok_or(|err| err.contains("i")), true);
+    /// println!("still alive {:?}", x);
+    /// ```
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "is_ok_err_or", issue = "166740")]
+    #[rustc_const_unstable(feature = "const_result_trait_fn", issue = "144211")]
+    pub const fn is_ok_or<F>(self, f: F) -> bool
+    where
+        F: [const] FnOnce(E) -> bool + [const] Destruct,
+        T: [const] Destruct,
+        E: [const] Destruct,
+    {
+        match self {
+            Ok(_) => true,
+            Err(e) => f(e),
         }
     }
 
@@ -656,16 +692,16 @@ impl<T, E> Result<T, E> {
     /// use std::io::{Error, ErrorKind};
     ///
     /// let x: Result<u32, Error> = Err(Error::new(ErrorKind::NotFound, "!"));
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), true);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), true);
     ///
     /// let x: Result<u32, Error> = Err(Error::new(ErrorKind::PermissionDenied, "!"));
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), false);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), false);
     ///
     /// let x: Result<u32, Error> = Ok(123);
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), false);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), false);
     ///
     /// let x: Result<u32, String> = Err("ownership".to_string());
-    /// assert_eq!(x.as_ref().is_err_and(|x| x.len() > 1), true);
+    /// assert_eq!(x.as_ref().is_err_and(|err| err.len() > 1), true);
     /// println!("still alive {:?}", x);
     /// ```
     #[must_use]
@@ -681,6 +717,42 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(_) => false,
             Err(e) => f(e),
+        }
+    }
+
+    /// Returns `true` if the result is [`Err`], or it is [`Ok`] and the value inside of it
+    /// matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(is_ok_err_or)]
+    /// let x: Result<u32, &str> = Ok(2);
+    /// assert_eq!(x.is_err_or(|x| x > 2), false);
+    ///
+    /// let x: Result<u32, &str> = Ok(10);
+    /// assert_eq!(x.is_err_or(|x| x > 2), true);
+    ///
+    /// let x: Result<u32, &str> = Err("max");
+    /// assert_eq!(x.is_err_or(|x| x > 2), true);
+    ///
+    /// let x: Result<u32, String> = Err("ownership".to_string());
+    /// assert_eq!(x.as_ref().is_err_or(|x| *x > 2), true);
+    /// println!("still alive {:?}", x);
+    /// ```
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "is_ok_err_or", issue = "166740")]
+    #[rustc_const_unstable(feature = "const_result_trait_fn", issue = "144211")]
+    pub const fn is_err_or<F>(self, f: F) -> bool
+    where
+        F: [const] FnOnce(T) -> bool + [const] Destruct,
+        T: [const] Destruct,
+        E: [const] Destruct,
+    {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => true,
         }
     }
 
@@ -1181,7 +1253,7 @@ impl<T, E> Result<T, E> {
     {
         match self {
             Ok(t) => t,
-            Err(e) => unwrap_failed(msg, &e),
+            Err(e) => unwrap_failed(msg, e),
         }
     }
 
@@ -1229,7 +1301,7 @@ impl<T, E> Result<T, E> {
     {
         match self {
             Ok(t) => t,
-            Err(e) => unwrap_failed("called `Result::unwrap()` on an `Err` value", &e),
+            Err(e) => unwrap_failed("called `Result::unwrap()` on an `Err` value", e),
         }
     }
 
@@ -1294,7 +1366,7 @@ impl<T, E> Result<T, E> {
         T: fmt::Debug,
     {
         match self {
-            Ok(t) => unwrap_failed(msg, &t),
+            Ok(t) => unwrap_failed(msg, t),
             Err(e) => e,
         }
     }
@@ -1325,7 +1397,7 @@ impl<T, E> Result<T, E> {
         T: fmt::Debug,
     {
         match self {
-            Ok(t) => unwrap_failed("called `Result::unwrap_err()` on an `Ok` value", &t),
+            Ok(t) => unwrap_failed("called `Result::unwrap_err()` on an `Ok` value", t),
             Err(e) => e,
         }
     }
@@ -1350,7 +1422,7 @@ impl<T, E> Result<T, E> {
     /// let s: String = only_good_news().into_ok();
     /// println!("{s}");
     /// ```
-    #[stable(feature = "unwrap_infallible", since = "CURRENT_RUSTC_VERSION")]
+    #[stable(feature = "unwrap_infallible", since = "1.101.0")]
     #[inline]
     #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
     #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
@@ -1384,7 +1456,7 @@ impl<T, E> Result<T, E> {
     /// let error: String = only_bad_news().into_err();
     /// println!("{error}");
     /// ```
-    #[stable(feature = "unwrap_infallible", since = "CURRENT_RUSTC_VERSION")]
+    #[stable(feature = "unwrap_infallible", since = "1.101.0")]
     #[inline]
     #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
     #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
@@ -1858,12 +1930,22 @@ impl<T, E> Result<Result<T, E>, E> {
 }
 
 // This is a separate function to reduce the code size of the methods
+//
+// Take `error` by value so that `unwrap` doesn't need to include a landing pad to drop `error`
+// during unwinding. This reduces the size of `unwrap` and allows it to be MIR inlined.
 #[cfg(not(panic = "immediate-abort"))]
-#[inline(never)]
+#[rustc_no_mir_inline]
 #[cold]
 #[track_caller]
-fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
-    panic!("{msg}: {error:?}");
+fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
+    // Do the actual formatting with a `&dyn Debug` to reduce code size.
+    #[inline(never)]
+    #[cold]
+    #[track_caller]
+    fn unwrap_failed_inner(msg: &str, error: &dyn fmt::Debug) -> ! {
+        panic!("{msg}: {error:?}")
+    }
+    unwrap_failed_inner(msg, &error)
 }
 
 // This is a separate function to avoid constructing a `dyn Debug`
@@ -1874,7 +1956,7 @@ fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
 #[inline]
 #[cold]
 #[track_caller]
-const fn unwrap_failed<T>(_msg: &str, _error: &T) -> ! {
+const fn unwrap_failed<T>(_msg: &str, _error: T) -> ! {
     panic!()
 }
 

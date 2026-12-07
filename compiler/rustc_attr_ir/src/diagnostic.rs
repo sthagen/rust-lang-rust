@@ -2,8 +2,10 @@
 use std::fmt;
 use std::fmt::Debug;
 
-use rustc_macros::{Decodable, Encodable, PrintAttribute, StableHash};
-use rustc_span::{DesugaringKind, Span, Symbol, kw};
+use rustc_macros::{
+    Decodable, Decodable_NoContext, Encodable, Encodable_NoContext, PrintAttribute, StableHash,
+};
+use rustc_span::{DesugaringKind, ErrorGuaranteed, Span, Symbol, kw};
 use thin_vec::ThinVec;
 use tracing::debug;
 
@@ -237,22 +239,22 @@ pub enum FormatArg {
     },
     // `{Self}`
     SelfUpper,
-    /// `{This}` and `{This:name}`.
+    /// `{this}` and `{this:name}`.
     This,
-    /// The sugared form: `{This:sugared}`.
+    /// The sugared form: `{this:resolved}`.
     ThisResolved,
-    /// The full path: `{This:path}`.
+    /// The full path: `{this:path}`.
     ThisPath,
-    /// what we're in, like a function, method, closure etc.
+    /// What we're in, like a function, method, closure etc. Used via `{item_context}`.
     ItemContext,
+    /// {found} in diagnostic::on_type_error
+    Found,
+    /// {expected} in diagnostic::on_type_error
+    Expected,
+    /// {unresolved} in diagnostic::on_unknown
+    Unresolved,
     /// What the user typed, if it doesn't match anything we can use.
     AsIs(Symbol),
-    /// {Found} in diagnostic::on_type_error
-    Found,
-    /// {Expected} in diagnostic::on_type_error
-    Expected,
-    /// {Unresolved} in diagnostic::on_unknown
-    Unresolved,
 }
 
 /// Represents the `on` filter in `#[rustc_on_unimplemented]`.
@@ -479,5 +481,31 @@ impl FilterOptions {
             Name::Cause => self.cause == Some(value),
             Name::GenericArg(arg) => self.generic_args.contains(&(arg, value)),
         }
+    }
+}
+
+/// An `AttrErrorGuaranteed` is the same thing as a normal `ErrorGuaranteed`, except attribute parsers sometimes don't emit diagnostics.
+/// This will contain a `None` if and only if `ShouldEmit::Nothing { no_bug: true }` is used.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(StableHash, Encodable_NoContext, Decodable_NoContext, PrintAttribute)]
+pub struct AttrErrorGuaranteed(Option<ErrorGuaranteed>);
+
+impl AttrErrorGuaranteed {
+    /// Constructs a `AttrErrorGuaranteed` with a `None` inside, this should only be called in `ShouldEmit::emit_err`.
+    #[deprecated = "Should only be called in `ShouldEmit::emit_err`"]
+    pub fn unchecked_attr_error_guaranteed() -> Self {
+        Self(None)
+    }
+
+    /// Retrieve the inner `ErrorGuaranteed`
+    /// This will panic if and only if `ShouldEmit::Nothing { no_bug: true }` is used.
+    pub fn unwrap(self) -> ErrorGuaranteed {
+        self.0.unwrap()
+    }
+}
+
+impl From<ErrorGuaranteed> for AttrErrorGuaranteed {
+    fn from(value: ErrorGuaranteed) -> Self {
+        Self(Some(value))
     }
 }

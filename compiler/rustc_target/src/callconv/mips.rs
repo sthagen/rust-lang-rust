@@ -1,7 +1,9 @@
-use rustc_abi::{Float, HasDataLayout, Integer, Numeric, Reg, RegKind, Size, TyAbiInterface};
+use rustc_abi::{
+    CanonAbi, Float, HasDataLayout, Integer, Numeric, Reg, RegKind, Size, TyAbiInterface,
+};
 use rustc_span::bug;
 
-use crate::callconv::{ArgAbi, CastTarget, FnAbi, Uniform};
+use crate::callconv::{ArgAbi, CastTarget, ComputeCallConv, Uniform};
 
 fn classify_ret<'a, Ty, C>(cx: &C, ret: &mut ArgAbi<'a, Ty>, offset: &mut Size)
 where
@@ -17,7 +19,7 @@ where
         Numeric::Int(Integer::I128, _) => false,
         Numeric::Float(Float::F32 | Float::F64) => true,
         Numeric::Float(Float::F16 | Float::F128) => false,
-        Numeric::Float(Float::F16B | Float::PpcF128) => bug!("unsupported on mips"),
+        Numeric::Float(Float::F16B | Float::X87F80 | Float::PpcF128) => bug!("unsupported on mips"),
     };
 
     if let Some(component) = ret.layout.complex_number(cx)
@@ -52,7 +54,7 @@ where
         return;
     }
     let dl = cx.data_layout();
-    let align = arg.layout.align.abi.max(dl.i32_align).min(dl.i64_align);
+    let align = arg.layout.align.max(dl.i32_align).min(dl.i64_align);
 
     if arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
         arg.make_indirect();
@@ -71,20 +73,24 @@ where
     *offset = offset.align_to(align) + size.align_to(align);
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct MipsCallConv {
+    offset: Size,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for MipsCallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    let mut offset = Size::ZERO;
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(cx, &mut fn_abi.ret, &mut offset);
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self { offset: Size::ZERO }
     }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
-        }
-        classify_arg(cx, arg, &mut offset);
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify_ret(cx, ret, &mut self.offset);
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        classify_arg(cx, arg, &mut self.offset);
     }
 }

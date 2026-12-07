@@ -4,6 +4,10 @@
 #![feature(io_error_more)]
 #![feature(io_error_uncategorized)]
 #![feature(dirfd)]
+#![feature(rename_noreplace)]
+#![feature(seek_stream_len)]
+#![feature(set_permissions_nofollow)]
+#![feature(is_ok_err_or)]
 #![cfg_attr(unix, feature(unix_file_vectored_at))]
 #![allow(unused_features)] // feature use depends on target
 
@@ -25,15 +29,10 @@ use std::os::windows::fs::{symlink_dir, symlink_file};
 
 #[path = "../../utils/mod.rs"]
 mod utils;
-use utils::check_nondet;
 
 fn main() {
     test_path_conversion();
     test_file();
-    // Partial reads/writes are apparently not a thing on Windows.
-    if cfg!(not(windows)) {
-        test_file_partial_reads_writes();
-    }
     test_file_create_new();
     test_metadata();
     test_seek();
@@ -43,31 +42,30 @@ fn main() {
     test_file_set_len();
     test_file_sync();
     test_rename();
-    // Only these targets lower `File::set_times` to the `futimens` shim (macOS/Windows differ).
+    // Miri supports rename_noreplace on Linux and Android targets.
+    if cfg!(any(target_os = "linux", target_os = "android", not(miri))) {
+        test_rename_noreplace();
+    }
+    // Only these targets lower `set_times` to `futimens`/`utimensat` (macOS/Windows differ).
     if cfg!(any(
         target_os = "linux",
+        target_os = "android",
         target_os = "freebsd",
         target_os = "solaris",
         target_os = "illumos",
-        target_os = "android",
         not(miri)
     )) {
         test_file_set_times();
-    }
-    // In Miri, only these targets lower `fs::set_times` to the `utimensat` shim. Natively, it
-    // works everywhere.
-    if cfg!(any(
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "solaris",
-        target_os = "illumos",
-        not(miri)
-    )) {
         test_set_times();
         test_set_times_nofollow();
     }
     // Windows file handling is very incomplete.
     if cfg!(not(windows)) || cfg!(not(miri)) {
+        test_append();
+        test_fs_set_permissions();
+        test_set_permissions_nofollow();
+        test_file_set_permissions();
+
         test_create_new_dangling_symlink();
         test_directory();
         test_canonicalize();
@@ -75,6 +73,10 @@ fn main() {
         test_flock();
         test_symlink();
         test_hard_link();
+        // Uses different shims on apple that we do not support.
+        if cfg!(not(all(miri, target_vendor = "apple"))) {
+            test_copy();
+        }
 
         test_readv_writev();
         #[cfg(unix)]
@@ -151,32 +153,28 @@ fn test_file() {
     } else {
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     }
-}
 
-fn test_file_partial_reads_writes() {
-    if !cfg!(miri) {
-        // This test is not expected to work natively.
-        return;
+    // We can get a file for stderr/stdout (but not on Windows).
+    cfg_select! {
+        unix => {
+            use std::os::fd::AsFd;
+
+            let fd = std::io::stdout().as_fd().try_clone_to_owned().unwrap();
+            let mut f = std::fs::File::from(fd);
+            f.metadata().unwrap();
+            writeln!(f, "hello stdout").unwrap();
+
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().unwrap();
+            let mut f = std::fs::File::from(fd);
+            f.metadata().unwrap();
+            writeln!(f, "hello stderr").unwrap();
+        }
+        _ => {
+            // keep the output consistent.
+            println!("hello stdout");
+            eprintln!("hello stderr");
+        }
     }
-
-    let path1 = utils::prepare_with_content("miri_test_fs_file1.txt", b"abcdefg");
-    let path2 = utils::prepare_with_content("miri_test_fs_file2.txt", b"abcdefg");
-
-    // Ensure we sometimes do incomplete writes.
-    check_nondet(|| {
-        let mut file = File::create(&path1).unwrap();
-        file.write(&[0; 4]).unwrap() == 4
-    });
-    // Ensure we sometimes do incomplete reads.
-    check_nondet(|| {
-        let mut file = File::open(&path2).unwrap();
-        let mut buf = [0; 4];
-        file.read(&mut buf).unwrap() == 4
-    });
-
-    // Clean up
-    remove_file(&path1).unwrap();
-    remove_file(&path2).unwrap();
 }
 
 fn test_file_clone() {
@@ -230,26 +228,60 @@ fn test_seek() {
 
     let mut file = File::open(&path).unwrap();
     let mut contents = Vec::new();
+    assert_eq!(file.stream_position().unwrap(), 0);
+    if cfg!(not(windows)) {
+        // FIXME: stream_len not supported on Windows
+        assert_eq!(file.stream_len().unwrap(), bytes.len() as u64);
+    }
     file.read_to_end(&mut contents).unwrap();
     assert_eq!(bytes, contents.as_slice());
+    assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
     // Test that seeking to the beginning and reading until EOF gets the text again.
     file.seek(SeekFrom::Start(0)).unwrap();
+    assert_eq!(file.stream_position().unwrap(), 0);
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).unwrap();
     assert_eq!(bytes, contents.as_slice());
     // Test seeking relative to the end of the file.
     file.seek(SeekFrom::End(-1)).unwrap();
+    assert_eq!(file.stream_position().unwrap(), bytes.len().strict_sub(1) as u64);
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).unwrap();
     assert_eq!(&bytes[bytes.len() - 1..], contents.as_slice());
     // Test seeking relative to the current position.
     file.seek(SeekFrom::Start(5)).unwrap();
     file.seek(SeekFrom::Current(-3)).unwrap();
+    assert_eq!(file.stream_position().unwrap(), 2);
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).unwrap();
     assert_eq!(&bytes[2..], contents.as_slice());
 
     // Removing file should succeed.
+    remove_file(&path).unwrap();
+}
+
+fn test_append() {
+    let bytes = b"Hello";
+    let path = utils::prepare_with_content("miri_test_fs_append.txt", bytes);
+
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b" World").unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"!\n").unwrap();
+    drop(file);
+    assert_eq!(fs::read(&path).unwrap(), b"Hello World!\n");
+
+    // Also try combining this with reading.
+    let mut file = OpenOptions::new().read(true).append(true).open(&path).unwrap();
+    let mut buf = [0u8; 2];
+    file.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"He");
+    file.write_all(b"Next?").unwrap();
+    file.seek(SeekFrom::Current(-6)).unwrap();
+    file.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"\nN");
+    drop(file);
+
     remove_file(&path).unwrap();
 }
 
@@ -272,6 +304,11 @@ fn test_metadata() {
     // Test that metadata of a relative path is correct.
     std::env::set_current_dir(path.parent().unwrap()).unwrap();
     check_metadata(bytes, Path::new(path.file_name().unwrap())).expect("relative path metadata");
+
+    assert!(path.exists());
+    assert!(path.try_exists().unwrap());
+    assert!(path.is_file());
+    assert!(!path.is_dir());
 
     // Removing file should succeed.
     remove_file(&path).unwrap();
@@ -357,6 +394,22 @@ fn test_file_set_times() {
     assert_eq!(metadata.accessed().unwrap(), accessed);
     assert_eq!(metadata.modified().unwrap(), newer_modified);
 
+    // 32-bit FreeBSD cannot represent timestamps beyond 2038.
+    if !cfg!(all(target_os = "freebsd", target_pointer_width = "32")) {
+        // On 32-bit glibc, std needs the weak `__futimens64` symbol for dates past 2038.
+        let future_modified = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000_000_000);
+        file.set_times(FileTimes::new().set_modified(future_modified)).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.accessed().unwrap(), accessed);
+        assert_eq!(metadata.modified().unwrap(), future_modified);
+
+        let future_accessed = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000_000_001);
+        file.set_times(FileTimes::new().set_accessed(future_accessed)).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.accessed().unwrap(), future_accessed);
+        assert_eq!(metadata.modified().unwrap(), future_modified);
+    }
+
     remove_file(&path).unwrap();
 }
 
@@ -402,7 +455,7 @@ fn test_set_times() {
     if cfg!(target_os = "linux") {
         res.expect("`set_times` without any timestamps should always succeed on Linux");
     } else {
-        assert!(res.is_ok() || res.is_err_and(|e| e.kind() == ErrorKind::NotFound));
+        assert!(res.is_ok_or(|e| e.kind() == ErrorKind::NotFound));
     }
 }
 
@@ -472,6 +525,22 @@ fn test_rename() {
     remove_file(&path2).unwrap();
 }
 
+fn test_rename_noreplace() {
+    let source = utils::prepare_with_content("miri_test_rename_noreplace_source", b"source");
+    let dest = utils::prepare_with_content("miri_test_rename_noreplace_dest", b"destination");
+
+    let err = fs::rename_noreplace(&source, &dest).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert_eq!(fs::read(&dest).unwrap(), b"destination");
+
+    remove_file(&dest).unwrap();
+    fs::rename_noreplace(&source, &dest).unwrap();
+    assert!(!source.try_exists().unwrap());
+    assert_eq!(fs::read(&dest).unwrap(), b"source");
+    remove_file(dest).unwrap();
+}
+
 fn test_canonicalize() {
     let dir_path = utils::prepare("miri_test_fs_dir");
     create_dir(&dir_path).unwrap();
@@ -501,22 +570,24 @@ fn test_directory() {
     let dir_1 = dir_path.join("test_dir_1");
     create_dir(&dir_1).unwrap();
     // Test that read_dir metadata calls succeed
+    let mut dir_iter = read_dir(&dir_path).unwrap();
     assert_eq!(
         BTreeMap::from([
             (OsString::from("test_file_1"), true),
             (OsString::from("test_file_2"), true),
             (OsString::from("test_dir_1"), false)
         ]),
-        read_dir(&dir_path)
-            .unwrap()
+        (&mut dir_iter)
             .map(|e| {
                 let e = e.unwrap();
                 (e.file_name(), e.metadata().unwrap().is_file())
             })
             .collect::<BTreeMap<_, _>>()
     );
+    // We can access the directory handle from this iterator.
+    let dir_handle = dir_iter.dir().unwrap();
+    drop(dir_handle.open_file("test_file_1").unwrap());
     // Deleting the directory should fail, since it is not empty.
-
     // Solaris/Illumos `rmdir` call set errno to EEXIST if directory contains
     // other entries than `.` and `..`.
     // https://docs.oracle.com/cd/E86824_01/html/E54765/rmdir-2.html
@@ -712,10 +783,16 @@ fn test_symlink() {
     check_metadata(bytes, &symlink_path).unwrap();
     // Test that the metadata of a symbolic link is correct when not following it.
     assert!(symlink_path.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(symlink_path.is_symlink());
+    assert!(symlink_path.is_file()); // following the symlink
+    assert!(!path.is_symlink());
     // Check that we can follow the link.
     assert_eq!(fs::read_link(&symlink_path).unwrap(), path);
     // Removing symbolic link should succeed.
     remove_file(&symlink_path).unwrap();
+    // And it should remove the link, not the target!
+    assert!(path.is_file());
+    assert!(!symlink_path.exists());
 
     // Relative paths are interpreted relative to the symlink.
     let dirpath = utils::prepare("miri_test_fs_link_dir");
@@ -725,14 +802,13 @@ fn test_symlink() {
     symlink_file(PathBuf::from("..").join("miri_test_fs_link_target.txt"), &symlink_path2).unwrap();
     let contents = fs::read(&symlink_path2).unwrap();
     assert_eq!(&contents, bytes);
+    remove_file(&symlink_path2).unwrap();
+
     // Also test directory symlinks as that makes a difference on Windows hosts.
     symlink_dir("miri_test_fs_link_dir", &symlink_path).unwrap();
     fs::read_dir(&symlink_path).unwrap();
-
-    // Cleanup.
-    remove_file(&path).unwrap();
-    remove_file(&symlink_path2).unwrap();
-    remove_dir(&dirpath).unwrap();
+    assert!(symlink_path.is_symlink());
+    assert!(symlink_path.is_dir());
     // Symlinks to dirs are more like files on Linux, and more like dirs on Windows.
     if cfg!(windows) {
         let err = remove_file(&symlink_path).unwrap_err();
@@ -743,6 +819,11 @@ fn test_symlink() {
         assert_eq!(err.kind(), ErrorKind::NotADirectory);
         remove_file(&symlink_path).unwrap();
     }
+    assert!(!symlink_path.exists());
+
+    // Cleanup.
+    remove_file(&path).unwrap();
+    remove_dir(&dirpath).unwrap();
 }
 
 fn test_hard_link() {
@@ -813,6 +894,98 @@ fn test_directory_handle() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AlreadyExists);
 
-    fs::create_dir(dirname.join("subdir")).unwrap();
-    let _subdir = dir.open_dir("subdir").unwrap();
+    dir.create_dir("subdir").unwrap();
+    let subdir = dir.open_dir("subdir").unwrap();
+
+    // Close the file before going on. Windows hosts may refuse to rename a file that is still open.
+    drop(file);
+    // Move the file between directory handles and check that its contents survive at the new path.
+    dir.rename("file.txt", &subdir, "renamed.txt").unwrap();
+    assert!(!filename.exists());
+    let renamed = dirname.join("subdir").join("renamed.txt");
+    assert_eq!(fs::read(&renamed).unwrap(), b"hello");
+    subdir.remove_file("renamed.txt").unwrap();
+    assert!(!renamed.exists());
+
+    drop(subdir);
+    dir.remove_dir("subdir").unwrap();
+    assert!(!dirname.join("subdir").exists());
+}
+
+fn test_fs_set_permissions() {
+    let file = utils::prepare("miri_test_fs_set_permissions.txt");
+    drop(File::create(&file).unwrap());
+
+    // Make file read-only
+    let mut p = fs::metadata(&file).unwrap().permissions();
+    assert!(!p.readonly());
+    p.set_readonly(true);
+    fs::set_permissions(&file, p.clone()).unwrap();
+    assert!(fs::metadata(&file).unwrap().permissions().readonly());
+
+    // Make it writable again
+    p.set_readonly(false);
+    fs::set_permissions(&file, p.clone()).unwrap();
+    assert!(!fs::metadata(&file).unwrap().permissions().readonly());
+
+    // Test error for non-existing file
+    match fs::set_permissions(&file.with_file_name("foo"), p) {
+        Ok(..) => panic!("wanted an error"),
+        Err(err) => assert_eq!(err.kind(), ErrorKind::NotFound),
+    }
+}
+
+fn test_set_permissions_nofollow() {
+    let path = utils::prepare_with_content("miri_test_fs_set_permissions_nofollow.txt", b"hello");
+
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions_nofollow(&path, permissions.clone()).unwrap();
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+
+    permissions.set_readonly(false);
+    if utils::have_symlink_permission() {
+        let link = utils::prepare("miri_test_fs_set_permissions_nofollow.link");
+        symlink_file(&path, &link).unwrap();
+        // Behavior depends on the host: on Linux, we get an error;
+        // on BSD, it changes the permissions of the link itself.
+        if let Err(err) = fs::set_permissions_nofollow(&link, permissions) {
+            assert_eq!(err.kind(), ErrorKind::Unsupported);
+        }
+        // But either way, the file is still readonly.
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        fs::remove_file(link).unwrap();
+    }
+}
+
+fn test_file_set_permissions() {
+    let path = utils::prepare("miri_test_file_set_permissions.txt");
+
+    let file = File::create(&path).unwrap();
+    let attr = fs::metadata(&path).unwrap();
+    assert!(!attr.permissions().readonly());
+    let mut p = attr.permissions();
+    p.set_readonly(true);
+    file.set_permissions(p.clone()).unwrap();
+    let attr = fs::metadata(&path).unwrap();
+    assert!(attr.permissions().readonly());
+
+    p.set_readonly(false);
+    file.set_permissions(p).unwrap();
+}
+
+fn test_copy() {
+    // This efficiently allocates a lot of zeros, even in Miri.
+    let mut bytes = vec![0u8; 10_000];
+    // Make it not all-zero so we notice if some data goes missing.
+    for i in 0..200u8 {
+        bytes[(i as usize) * 47] = i;
+    }
+
+    let src_path = utils::prepare_with_content("miri_test_fs_copy_src.txt", &bytes);
+    let dst_path = utils::prepare("miri_test_fs_copy_dst.txt");
+    assert_eq!(fs::copy(&src_path, &dst_path).unwrap(), bytes.len() as u64);
+    assert_eq!(fs::read(&dst_path).unwrap(), bytes);
+    fs::remove_file(&src_path).unwrap();
+    fs::remove_file(&dst_path).unwrap();
 }

@@ -44,7 +44,7 @@ pub enum Annotatable {
     Item(Box<ast::Item>),
     AssocItem(Box<ast::AssocItem>, AssocCtxt),
     ForeignItem(Box<ast::ForeignItem>),
-    Stmt(Box<ast::Stmt>),
+    Stmt(ast::Stmt),
     Expr(Box<ast::Expr>),
     Arm(ast::Arm),
     ExprField(ast::ExprField),
@@ -168,7 +168,7 @@ impl Annotatable {
 
     pub fn expect_stmt(self) -> ast::Stmt {
         match self {
-            Annotatable::Stmt(stmt) => *stmt,
+            Annotatable::Stmt(stmt) => stmt,
             _ => panic!("expected statement"),
         }
     }
@@ -272,12 +272,12 @@ impl<'cx> MacroExpanderResult<'cx> {
         site_span: Span,
         arm_span: Span,
         macro_ident: Ident,
-    ) -> Self {
+    ) -> Box<dyn MacResult + 'cx> {
         // Emit SEMICOLON_IN_EXPRESSIONS_FROM_MACROS here, rather than the NON_LOCAL version.
         let is_local = true;
         let parser =
             ParserAnyMacro::from_tts(cx, tts, site_span, arm_span, is_local, macro_ident, &[], &[]);
-        ExpandResult::Ready(Box::new(parser))
+        Box::new(parser)
     }
 }
 
@@ -689,7 +689,7 @@ pub enum SyntaxExtensionKind {
     ),
 
     /// An AST-based function-like macro.
-    LegacyBang(
+    AstBang(
         /// An expander with signature TokenStream -> AST.
         Arc<dyn TTMacroExpander + sync::DynSync + sync::DynSend>,
     ),
@@ -703,7 +703,7 @@ pub enum SyntaxExtensionKind {
     ),
 
     /// An AST-based attribute macro.
-    LegacyAttr(
+    AstAttr(
         /// An expander with signature (AST, AST) -> AST.
         /// The first AST fragment is the attribute itself, the second is the annotated item.
         /// The produced AST fragment replaces the input AST fragment.
@@ -722,14 +722,14 @@ pub enum SyntaxExtensionKind {
         /// The produced TokenStream is appended to the input TokenStream.
         ///
         /// FIXME: The text above describes how this should work. Currently it
-        /// is handled identically to `LegacyDerive`. It should be migrated to
+        /// is handled identically to `AstDerive`. It should be migrated to
         /// a token-based representation like `Bang` and `Attr`, instead of
         /// using `MultiItemModifier`.
         Arc<dyn MultiItemModifier + sync::DynSync + sync::DynSend>,
     ),
 
     /// An AST-based derive macro.
-    LegacyDerive(
+    AstDerive(
         /// An expander with signature AST -> AST.
         /// The produced AST fragment is appended to the input AST fragment.
         Arc<dyn MultiItemModifier + sync::DynSync + sync::DynSend>,
@@ -742,12 +742,12 @@ pub enum SyntaxExtensionKind {
 }
 
 impl SyntaxExtensionKind {
-    /// Returns `Some(expander)` for a macro usable as a `LegacyBang`; otherwise returns `None`
+    /// Returns `Some(expander)` for a macro usable as a `AstBang`; otherwise returns `None`
     ///
     /// This includes a `MacroRules` with function-like rules.
-    pub fn as_legacy_bang(&self) -> Option<&(dyn TTMacroExpander + sync::DynSync + sync::DynSend)> {
+    pub fn as_ast_bang(&self) -> Option<&(dyn TTMacroExpander + sync::DynSync + sync::DynSend)> {
         match self {
-            SyntaxExtensionKind::LegacyBang(exp) => Some(exp.as_ref()),
+            SyntaxExtensionKind::AstBang(exp) => Some(exp.as_ref()),
             SyntaxExtensionKind::MacroRules(exp) if exp.kinds().contains(MacroKinds::BANG) => {
                 Some(exp.as_ref())
             }
@@ -805,12 +805,12 @@ impl SyntaxExtension {
     pub fn macro_kinds(&self) -> MacroKinds {
         match self.kind {
             SyntaxExtensionKind::Bang(..)
-            | SyntaxExtensionKind::LegacyBang(..)
+            | SyntaxExtensionKind::AstBang(..)
             | SyntaxExtensionKind::GlobDelegation(..) => MacroKinds::BANG,
             SyntaxExtensionKind::Attr(..)
-            | SyntaxExtensionKind::LegacyAttr(..)
+            | SyntaxExtensionKind::AstAttr(..)
             | SyntaxExtensionKind::NonMacroAttr => MacroKinds::ATTR,
-            SyntaxExtensionKind::Derive(..) | SyntaxExtensionKind::LegacyDerive(..) => {
+            SyntaxExtensionKind::Derive(..) | SyntaxExtensionKind::AstDerive(..) => {
                 MacroKinds::DERIVE
             }
             SyntaxExtensionKind::MacroRules(ref m) => m.kinds(),

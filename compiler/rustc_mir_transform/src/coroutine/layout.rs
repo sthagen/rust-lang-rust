@@ -23,7 +23,7 @@
 use std::ops;
 
 use itertools::izip;
-use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_abi::{FieldIdx, PackCoroutineLayout, VariantIdx};
 use rustc_attr_ir::find_attr;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
@@ -34,7 +34,6 @@ use rustc_index::{Idx, IndexVec};
 use rustc_infer::traits::TraitErrors;
 use rustc_lint_defs::builtin::MUST_NOT_SUSPEND;
 use rustc_middle::mir::*;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt, TypingMode};
 use rustc_mir_dataflow::impls::{
     MaybeBorrowedLocals, MaybeLiveLocals, MaybeRequiresStorage, MaybeStorageLive,
@@ -48,9 +47,7 @@ use rustc_trait_selection::infer::TyCtxtInferExt as _;
 use rustc_trait_selection::traits::{ObligationCause, ObligationCauseCode, ObligationCtxt};
 use tracing::{debug, instrument};
 
-use crate::diagnostics::{MustNotSupend, MustNotSuspendReason};
-
-const SELF_ARG: Local = Local::arg(0);
+use crate::diagnostics::{MustNotSuspend, MustNotSuspendReason};
 
 pub(super) struct LivenessInfo {
     /// Which locals are live across any suspension point.
@@ -112,7 +109,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
     let mut borrowed_locals_cursor = ResultsCursor::new_owning(body, borrowed_locals);
 
     for (block, data) in body.basic_blocks.iter_enumerated() {
-        let TerminatorKind::Yield { .. } = data.terminator().kind else { continue };
+        let TerminatorKind::Yield { .. } = data.terminator.kind else { continue };
 
         let loc = Location { block, statement_index: data.statements.len() };
 
@@ -146,7 +143,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
         live_locals.intersect(requires_storage_cursor.get());
 
         // The coroutine argument is ignored.
-        live_locals.remove(SELF_ARG);
+        live_locals.remove(ty::CAPTURE_STRUCT_LOCAL);
 
         debug!(?loc, ?live_locals);
 
@@ -155,7 +152,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
         live_locals_at_any_suspension_point.union(&live_locals);
 
         live_locals_at_suspension_points.push(live_locals);
-        source_info_at_suspension_points.push(data.terminator().source_info);
+        source_info_at_suspension_points.push(data.terminator.source_info);
     }
 
     debug!(?live_locals_at_any_suspension_point);
@@ -262,7 +259,7 @@ fn compute_storage_conflicts<'mir, 'tcx>(
     // - reachable blocks that end in `Unreachable`, because they never complete execution and
     //   conflicts within them are spurious.
     let blocks = traversal::reachable(body).filter_map(|(bb, data)| {
-        (!matches!(data.terminator().kind, TerminatorKind::Unreachable)).then_some(bb)
+        (!matches!(data.terminator.kind, TerminatorKind::Unreachable)).then_some(bb)
     });
     visit_results(body, blocks, results, &mut visitor);
 
@@ -444,8 +441,14 @@ pub(super) fn compute_layout<'tcx>(
         tys[saved_local].debuginfo_name.get_or_insert(var.name);
     }
 
-    let layout =
-        CoroutineLayout { field_tys: tys, variant_fields, variant_source_info, storage_conflicts };
+    let layout = CoroutineLayout {
+        field_tys: tys,
+        variant_fields,
+        variant_source_info,
+        storage_conflicts,
+        // FIXME(-Zpack-coroutine-layout): Stop ignoring the flag here.
+        pack: PackCoroutineLayout::Classic,
+    };
     debug!(?remap);
     debug!(?layout);
     debug!(?storage_liveness);
@@ -701,13 +704,13 @@ fn check_must_not_suspend_def(
     hir_id: hir::HirId,
     data: SuspendCheckData<'_>,
 ) -> bool {
-    if let Some(reason_str) = find_attr!(tcx, def_id, MustNotSupend {reason} => reason) {
+    if let Some(reason_str) = find_attr!(tcx, def_id, MustNotSuspend {reason} => reason) {
         let reason = reason_str.map(|s| MustNotSuspendReason { span: data.source_span, reason: s });
         tcx.emit_node_span_lint(
             MUST_NOT_SUSPEND,
             hir_id,
             data.source_span,
-            MustNotSupend {
+            MustNotSuspend {
                 tcx,
                 yield_sp: data.yield_span,
                 reason,

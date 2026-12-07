@@ -56,7 +56,7 @@ pub(super) fn extract_refined_covspans<'tcx>(
 
             // Each pushed covspan should have the same context as the body span.
             // If it somehow doesn't, discard the covspan.
-            if !body_span.eq_ctxt(covspan_span) {
+            if body_span.ctxt() != covspan_span.ctxt() {
                 // There is currently no known way for this to happen, but if it
                 // does happen then dropping the offending span is better than
                 // having tricky macro expansions trigger an ICE.
@@ -134,7 +134,7 @@ fn single_covspan_for_child_context(
     let bcb = match node.expn_kind {
         // For bang-macros (e.g. `assert!`, `trace!`) and for `await`, taking
         // the "first" BCB in dominator order seems to give good results.
-        ExpnKind::Macro(MacroKind::Bang, _) | ExpnKind::Desugaring(DesugaringKind::Await) => {
+        ExpnKind::Macro(MacroKind::Bang, _) | ExpnKind::Desugaring(DesugaringKind::Await, ..) => {
             minmax_bcbs.min
         }
         // For other kinds of expansion, taking the "last" (most-dominated) BCB

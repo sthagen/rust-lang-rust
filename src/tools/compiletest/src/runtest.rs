@@ -16,16 +16,17 @@ use tracing::*;
 use crate::common::{
     CompareMode, Config, Debugger, ForcePassMode, PassFailMode, RunResult, TestMode, TestPaths,
     TestSuite, UI_EXTENSIONS, UI_FIXED, UI_RUN_STDERR, UI_RUN_STDOUT, UI_STDERR, UI_STDOUT, UI_SVG,
-    UI_WINDOWS_SVG, expected_output_path, incremental_dir, output_base_dir, output_base_name,
+    expected_output_path, incremental_dir, output_base_dir, output_base_name,
 };
 use crate::directives::{AuxCrate, TestProps};
+use crate::edition::Edition;
 use crate::errors::{Error, ErrorKind, load_errors};
 use crate::executor::TestVariant;
 use crate::output_capture::ConsoleOut;
 use crate::read2::{Truncated, read2_abbreviated};
 use crate::runtest::compute_diff::{DiffLine, diff_by_lines, make_diff, write_diff};
-use crate::util::{ArgFileCommand, Utf8PathBufExt, add_dylib_path, static_regex};
-use crate::{json, stamp_file_path};
+use crate::util::{Utf8PathBufExt, add_dylib_path, static_regex};
+use crate::{discovery, json};
 
 // Helper modules that implement test running logic for each test suite.
 // tidy-alphabetical-start
@@ -52,44 +53,6 @@ mod tests;
 
 const FAKE_SRC_BASE: &str = "fake-test-src-base";
 
-#[cfg(windows)]
-fn disable_error_reporting<F: FnOnce() -> R, R>(f: F) -> R {
-    use std::sync::Mutex;
-
-    use windows::Win32::System::Diagnostics::Debug::{
-        SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
-    };
-
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    // Error mode is a global variable, so lock it so only one thread will change it
-    let _lock = LOCK.lock().unwrap();
-
-    // Tell Windows to not show any UI on errors (such as terminating abnormally). This is important
-    // for running tests, since some of them use abnormal termination by design. This mode is
-    // inherited by all child processes.
-    //
-    // Note that `run-make` tests require `SEM_FAILCRITICALERRORS` in addition to suppress Windows
-    // Error Reporting (WER) error dialogues that come from "critical failures" such as missing
-    // DLLs.
-    //
-    // See <https://github.com/rust-lang/rust/issues/132092> and
-    // <https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-seterrormode?redirectedfrom=MSDN>.
-    unsafe {
-        // read inherited flags
-        let old_mode = SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
-        SetErrorMode(old_mode | SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
-        let r = f();
-        SetErrorMode(old_mode);
-        r
-    }
-}
-
-#[cfg(not(windows))]
-fn disable_error_reporting<F: FnOnce() -> R, R>(f: F) -> R {
-    f()
-}
-
 /// The platform-specific library name
 fn get_lib_name(name: &str, aux_type: AuxType, wasm_proc_macros: bool) -> Option<String> {
     match aux_type {
@@ -101,7 +64,7 @@ fn get_lib_name(name: &str, aux_type: AuxType, wasm_proc_macros: bool) -> Option
         AuxType::Lib => Some(format!("lib{name}.rlib")),
         // FIXME maybe use `rustc --print file-names` instead?
         AuxType::ProcMacro if wasm_proc_macros => Some(format!("{name}.wasm")),
-        AuxType::Dylib | AuxType::ProcMacro => Some(dylib_name(name)),
+        AuxType::Dylib | AuxType::ProcMacro | AuxType::Lint => Some(dylib_name(name)),
     }
 }
 
@@ -179,7 +142,11 @@ pub(crate) fn run(
     cx.create_stamp();
 }
 
-pub(crate) fn compute_stamp_hash(config: &Config, variant: &TestVariant) -> String {
+pub(crate) fn compute_stamp_hash(
+    config: &Config,
+    file: &Utf8Path,
+    variant: &TestVariant,
+) -> String {
     let mut hash = DefaultHasher::new();
     config.stage_id.hash(&mut hash);
     config.run.hash(&mut hash);
@@ -209,6 +176,7 @@ pub(crate) fn compute_stamp_hash(config: &Config, variant: &TestVariant) -> Stri
 
     if config.mode == TestMode::Ui {
         config.force_pass_mode.hash(&mut hash);
+        config.skip_output_checks(file, variant.revision()).hash(&mut hash);
     }
 
     format!("{:x}", hash.finish())
@@ -222,6 +190,14 @@ struct TestCx<'test> {
     props: &'test TestProps,
     testpaths: &'test TestPaths,
     variant: &'test TestVariant,
+}
+
+impl TestCx<'_> {
+    fn edition(self) -> Edition {
+        // We're always explicitly defaulting to rustc's default to suppress the
+        // warning that rustc emits when no edition gets specified.
+        self.props.edition.or(self.config.edition).unwrap_or(Edition::RUSTC_DEFAULT)
+    }
 }
 
 enum ReadFrom {
@@ -253,12 +229,35 @@ enum Emit {
     LinkArgsAsm,
 }
 
-/// Indicates whether we are using `rustc` or `rustdoc` to compile an input file.
+/// Indicates whether we are using `rustc`, `rustdoc` or `compiletest-lint-driver`` to compile an input file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompilerKind {
     Rustc,
     Rustdoc,
+    LintDriver,
 }
+
+/// Unstable compiler flags that compiletest passes to UI tests on its own, i.e. without specific
+/// tests opting into them explicitly.
+/// This should include both flags that are always passed unconditionally (e.g. `-Zui-testing`) and
+/// flags that are enabled across the whole test suite when compiletest is configured in a
+/// certain way (e.g. a specific `-Zcodegen-backend` being used for all tests).
+///
+/// Note: try to keep this up-to-date with [`TestCx::make_compile_args`].
+pub(crate) const COMPILETEST_UI_SUITE_UNSTABLE_FLAGS: &[&str] = &[
+    "simulate-remapped-rust-src-base",
+    "translate-remapped-path-to-local-path",
+    "ignore-directory-in-diagnostics-source-blocks",
+    "deduplicate-diagnostics",
+    "write-long-types-to-disk",
+    "codegen-backend",
+    "next-solver",
+    "polonius",
+    "wasm-proc-macros",
+    "threads",
+    "ui-testing",
+    "unstable-options",
+];
 
 impl<'test> TestCx<'test> {
     /// Code executed for each revision in turn (or, if there are no
@@ -381,7 +380,7 @@ impl<'test> TestCx<'test> {
         }
     }
 
-    /// Runs a [`ArgFileCommand`] and waits for it to finish, then converts its exit
+    /// Runs a [`Command`] and waits for it to finish, then converts its exit
     /// status and output streams into a [`ProcRes`].
     ///
     /// The command might have succeeded or failed; it is the caller's
@@ -391,8 +390,7 @@ impl<'test> TestCx<'test> {
     /// Panics if the command couldn't be executed at all
     /// (e.g. because the executable could not be found).
     #[must_use = "caller should check whether the command succeeded"]
-    fn run_command_to_procres(&self, cmd: ArgFileCommand) -> ProcRes {
-        let (mut cmd, _arg_file) = cmd.build().unwrap();
+    fn run_command_to_procres(&self, mut cmd: Command) -> ProcRes {
         let output = cmd
             .output()
             .unwrap_or_else(|e| self.fatal(&format!("failed to exec `{cmd:?}` because: {e}")));
@@ -434,6 +432,7 @@ impl<'test> TestCx<'test> {
             .arg(&aux_dir)
             .arg("-A")
             .arg("internal_features")
+            .arg(self.edition().to_flag())
             .args(&self.props.compile_flags)
             .envs(self.props.rustc_env.clone());
         self.maybe_add_external_args(&mut rustc, &self.config.target_rustcflags);
@@ -482,11 +481,9 @@ impl<'test> TestCx<'test> {
             let normalized_revision = normalize_revision(revision);
             let cfg_arg = ["--cfg", &normalized_revision];
             let arg = format!("--cfg={normalized_revision}");
-            // Handle if compile_flags is length 1
             let contains_arg =
-                self.props.compile_flags.iter().any(|considered_arg| *considered_arg == arg);
-            let contains_cfg_arg = self.props.compile_flags.windows(2).any(|args| args == cfg_arg);
-            if contains_arg || contains_cfg_arg {
+                |flags: &[_]| flags.contains(&arg) || flags.windows(2).any(|args| args == cfg_arg);
+            if contains_arg(&self.props.compile_flags) || contains_arg(&self.props.doc_flags) {
                 error!(
                     "redundant cfg argument `{normalized_revision}` is already created by the \
                     revision"
@@ -548,6 +545,7 @@ impl<'test> TestCx<'test> {
             .arg("internal_features");
         self.set_revision_flags(&mut rustc);
         self.maybe_add_external_args(&mut rustc, &self.config.target_rustcflags);
+        rustc.arg(self.edition().to_flag());
         rustc.args(&self.props.compile_flags);
 
         self.compose_and_run_compiler(rustc, Some(src))
@@ -585,7 +583,7 @@ impl<'test> TestCx<'test> {
 
     /// Check `error-pattern` and `regex-error-pattern` directives.
     fn check_all_error_patterns(&self, output_to_check: &str, proc_res: &ProcRes) {
-        let mut missing_patterns: Vec<String> = Vec::new();
+        let mut missing_patterns: Vec<&str> = Vec::new();
         self.check_error_patterns(output_to_check, &mut missing_patterns);
         self.check_regex_error_patterns(output_to_check, proc_res, &mut missing_patterns);
 
@@ -610,27 +608,30 @@ impl<'test> TestCx<'test> {
         }
     }
 
-    fn check_error_patterns(&self, output_to_check: &str, missing_patterns: &mut Vec<String>) {
+    fn check_error_patterns<'this>(
+        &'this self,
+        output_to_check: &str,
+        missing_patterns: &mut Vec<&'this str>,
+    ) {
         debug!("check_error_patterns");
         for pattern in &self.props.error_patterns {
-            if output_to_check.contains(pattern.trim()) {
+            if output_to_check.contains(pattern) {
                 debug!("found error pattern {}", pattern);
             } else {
-                missing_patterns.push(pattern.to_string());
+                missing_patterns.push(pattern);
             }
         }
     }
 
-    fn check_regex_error_patterns(
-        &self,
+    fn check_regex_error_patterns<'this>(
+        &'this self,
         output_to_check: &str,
         proc_res: &ProcRes,
-        missing_patterns: &mut Vec<String>,
+        missing_patterns: &mut Vec<&'this str>,
     ) {
         debug!("check_regex_error_patterns");
 
         for pattern in &self.props.regex_error_patterns {
-            let pattern = pattern.trim();
             let re = match Regex::new(pattern) {
                 Ok(re) => re,
                 Err(err) => {
@@ -643,7 +644,7 @@ impl<'test> TestCx<'test> {
             if re.is_match(output_to_check) {
                 debug!("found regex error pattern {}", pattern);
             } else {
-                missing_patterns.push(pattern.to_string());
+                missing_patterns.push(pattern);
             }
         }
     }
@@ -705,7 +706,6 @@ impl<'test> TestCx<'test> {
         let mut found = vec![false; expected_errors.len()];
         for actual_error in actual_errors {
             for pattern in &self.props.error_patterns {
-                let pattern = pattern.trim();
                 if actual_error.msg.contains(pattern) {
                     let q = if actual_error.line_num.is_none() { "?" } else { "" };
                     self.fatal(&format!(
@@ -960,6 +960,7 @@ impl<'test> TestCx<'test> {
             emit,
             allow_unused,
             LinkToAux::Yes,
+            self.edition(),
             passes,
         );
 
@@ -1040,11 +1041,14 @@ impl<'test> TestCx<'test> {
             .arg(file_to_doc)
             .arg("-A")
             .arg("internal_features")
-            // FIXME(#160895): While the new solver is enabled by default on nightly,
+            // FIXME(#160895): While the new solver is already enabled by default,
             // we don't want to use it in our tests for now.
             .arg("-Znext-solver=coherence")
+            .arg(self.edition().to_flag())
             .args(&self.props.compile_flags)
             .args(&self.props.doc_flags);
+
+        self.set_revision_flags(&mut rustdoc);
 
         match kind {
             DocKind::Html => {
@@ -1083,6 +1087,7 @@ impl<'test> TestCx<'test> {
             rustdoc_merge
                 .arg("-o")
                 .arg(out_dir.as_ref())
+                .arg(self.edition().to_flag())
                 .args(&self.props.compile_flags)
                 .args(&self.props.doc_flags)
                 .arg("--read-doc-meta-dir")
@@ -1247,6 +1252,7 @@ impl<'test> TestCx<'test> {
         !self.props.aux.builds.is_empty()
             || !self.props.aux.crates.is_empty()
             || !self.props.aux.proc_macros.is_empty()
+            || !self.props.aux.lints.is_empty()
     }
 
     fn aux_output_dir(&self) -> Utf8PathBuf {
@@ -1280,12 +1286,40 @@ impl<'test> TestCx<'test> {
             self.build_auxiliary(rel_ab, &aux_dir, Some(AuxType::Bin));
         }
 
+        for lint in &self.props.aux.lints {
+            self.build_auxiliary(lint, &aux_dir, Some(AuxType::Lint));
+        }
+
         let path_to_crate_name = |path: &str| -> String {
             path.rsplit_once('/')
                 .map_or(path, |(_, tail)| tail)
                 .trim_end_matches(".rs")
                 .replace('-', "_")
         };
+
+        let lint_lib_paths = self
+            .props
+            .aux
+            .lints
+            .iter()
+            .filter_map(|p| {
+                if let Some(lib_name) = get_lib_name(
+                    &path_to_crate_name(p),
+                    AuxType::Lint,
+                    self.config.wasm_proc_macros,
+                ) {
+                    Some(aux_dir.join(lib_name).to_string())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if !lint_lib_paths.is_empty() {
+            rustc.env(
+                "COMPILETEST_LINT_DRIVER_PATHS",
+                std::env::join_paths(lint_lib_paths).unwrap(),
+            );
+        }
 
         let add_extern = |rustc: &mut Command,
                           extern_modifiers: Option<&str>,
@@ -1361,6 +1395,9 @@ impl<'test> TestCx<'test> {
     /// directory.
     fn build_minicore(&self) -> Utf8PathBuf {
         let output_file_path = self.output_base_dir().join("libminicore.rlib");
+
+        // We want to inherit *all* `TestProps` from the test that added minicore *except*
+        // for the edition which we want to keep fixed to the latest stable one.
         let mut rustc = self.make_compile_args(
             CompilerKind::Rustc,
             &self.config.minicore_path,
@@ -1368,11 +1405,13 @@ impl<'test> TestCx<'test> {
             Emit::None,
             AllowUnused::Yes,
             LinkToAux::No,
+            Edition::LATEST_STABLE,
             vec![],
         );
 
         rustc.args(&["--crate-type", "rlib"]);
         rustc.arg("-Cpanic=abort");
+        rustc.arg("--check-cfg=cfg(target_has_reliable_f16b)");
         rustc.args(self.props.minicore_compile_flags.clone());
 
         let res =
@@ -1421,6 +1460,8 @@ impl<'test> TestCx<'test> {
             } else {
                 aux_props.force_host = true;
             }
+        } else if aux_type == Some(AuxType::Lint) {
+            aux_props.force_host = true;
         }
         let mut aux_dir = aux_dir.to_path_buf();
         if aux_type == Some(AuxType::Bin) {
@@ -1448,6 +1489,7 @@ impl<'test> TestCx<'test> {
             Emit::None,
             AllowUnused::No,
             LinkToAux::No,
+            aux_cx.edition(),
             Vec::new(),
         );
         aux_cx.build_all_auxiliary(&aux_dir, &mut aux_rustc);
@@ -1461,6 +1503,8 @@ impl<'test> TestCx<'test> {
             (AuxType::Bin, Some("bin"))
         } else if aux_type == Some(AuxType::ProcMacro) {
             (AuxType::ProcMacro, Some("proc-macro"))
+        } else if aux_type == Some(AuxType::Lint) {
+            (AuxType::Lint, Some("dylib"))
         } else if aux_type.is_some() {
             panic!("aux_type {aux_type:?} not expected");
         } else if aux_props.no_prefer_dynamic {
@@ -1555,20 +1599,24 @@ impl<'test> TestCx<'test> {
         aux_path: Option<&Utf8Path>,
         input: Option<String>,
     ) -> ProcRes {
-        let cmdline = {
-            let cmdline = self.make_cmdline(&command, lib_path);
-            self.logv(format_args!("executing {cmdline}"));
-            cmdline
-        };
-
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
 
+        let lint_driver_path =
+            self.config.rustc_lint_driver_lib_path.as_ref().map(Utf8PathBuf::as_path);
         // Need to be sure to put both the lib_path and the aux path in the dylib
         // search path for the child.
-        add_dylib_path(&mut command, iter::once(lib_path).chain(aux_path));
+        add_dylib_path(
+            &mut command,
+            iter::once(lib_path)
+                .chain(aux_path)
+                .chain(lint_driver_path.filter(|_| !self.props.aux.lints.is_empty())),
+        );
 
-        let mut child = disable_error_reporting(|| command.spawn())
-            .unwrap_or_else(|e| panic!("failed to exec `{command:?}`: {e:?}"));
+        let cmdline = format!("{command:?}");
+        self.logv(format_args!("executing {cmdline}"));
+
+        let mut child =
+            command.spawn().unwrap_or_else(|e| panic!("failed to exec `{command:?}`: {e:?}"));
         if let Some(input) = input {
             child.stdin.as_mut().unwrap().write_all(input.as_bytes()).unwrap();
         }
@@ -1596,6 +1644,9 @@ impl<'test> TestCx<'test> {
     /// Choose a compiler kind (rustc or rustdoc) for compiling test files,
     /// based on the test suite being tested.
     fn compiler_kind_for_non_aux(&self) -> CompilerKind {
+        if !self.props.aux.lints.is_empty() {
+            return CompilerKind::LintDriver;
+        }
         match self.config.suite {
             TestSuite::RustdocJs | TestSuite::RustdocJson | TestSuite::RustdocUi => {
                 CompilerKind::Rustdoc
@@ -1634,6 +1685,7 @@ impl<'test> TestCx<'test> {
         emit: Emit,
         allow_unused: AllowUnused,
         link_to_aux: LinkToAux,
+        edition: Edition,
         passes: Vec<String>, // Vec of passes under mir-opt test to be dumped
     ) -> Command {
         // FIXME(Zalathar): We should have a cleaner distinction between
@@ -1643,6 +1695,9 @@ impl<'test> TestCx<'test> {
             CompilerKind::Rustdoc => {
                 Command::new(&self.config.rustdoc_path.clone().expect("no rustdoc built yet"))
             }
+            CompilerKind::LintDriver => Command::new(
+                self.config.rustc_lint_driver_path.as_ref().expect("no rustc lint driver provided"),
+            ),
         };
         compiler.arg(input_file);
 
@@ -1659,6 +1714,9 @@ impl<'test> TestCx<'test> {
         {
             compiler.arg("-Zunstable-options").arg("--disable-minification");
         }
+
+        // Note: when adding new unstable compile flags here, also update
+        // `COMPILETEST_UI_SUITE_UNSTABLE_FLAGS`
 
         // Hide libstd sources from ui tests to make sure we generate the stderr
         // output that users will see.
@@ -1691,8 +1749,14 @@ impl<'test> TestCx<'test> {
         if !self.props.compile_flags.iter().any(|flag| flag.starts_with("--sysroot"))
             && !self.config.host_rustcflags.iter().any(|flag| flag == "--sysroot")
         {
-            // In stage 0, make sure we use `stage0-sysroot` instead of the bootstrap sysroot.
-            compiler.arg("--sysroot").arg(&self.config.sysroot_base);
+            if compiler_kind == CompilerKind::LintDriver {
+                compiler
+                    .arg("--sysroot")
+                    .arg(self.config.rustc_lint_driver_sysroot.as_ref().unwrap());
+            } else {
+                // In stage 0, make sure we use `stage0-sysroot` instead of the bootstrap sysroot.
+                compiler.arg("--sysroot").arg(&self.config.sysroot_base);
+            }
         }
 
         // If the provided codegen backend is not LLVM, we need to pass it.
@@ -1771,6 +1835,26 @@ impl<'test> TestCx<'test> {
             debug!("dir_opt: {:?}", dir_opt);
             rustc.arg(dir_opt);
         };
+
+        if !self.config.parallel_frontend_enabled() {
+            // If the parallel frontend thread count was not specified, we override
+            // it to 1, because the tested toolchain might have a different default
+            // value for the frontend thread count, but we want to run tests in
+            // compiletest with the sequential frontend for now, until we prepare the testing
+            // infrastructure of all test suites to support potentially non-deterministic order of
+            // diagnostics.
+
+            // We can't set this option if the test already specifies the frontend thread count
+            // though.
+            if !self
+                .props
+                .compile_flags
+                .iter()
+                .any(|flag| flag.contains("-Zthreads") || flag.contains("--jobs-frontend"))
+            {
+                compiler.arg("-Zthreads=1");
+            }
+        }
 
         match self.config.mode {
             TestMode::Incremental => {
@@ -1926,13 +2010,13 @@ impl<'test> TestCx<'test> {
                     // `rustdoc` uses `-o` for the output directory.
                     compiler.arg("-o").arg(path);
                 }
-                CompilerKind::Rustc => {
+                CompilerKind::Rustc | CompilerKind::LintDriver => {
                     compiler.arg("--out-dir").arg(path);
                 }
             },
         }
 
-        // FIXME(#160895): While the new solver is enabled by default on nightly,
+        // FIXME(#160895): While the new solver is already enabled by default,
         // we don't want to use it in our tests for now.
         compiler.args(["-Znext-solver=coherence"]);
 
@@ -1955,22 +2039,27 @@ impl<'test> TestCx<'test> {
             None => {}
         }
 
-        // Add `-A unused` before `config` flags and in-test (`props`) flags, so that they can
-        // overwrite this.
-        // Don't allow `unused_attributes` since these are usually actual mistakes, rather than just unused code.
-        if let AllowUnused::Yes = allow_unused {
-            compiler.args(&["-A", "unused", "-W", "unused_attributes"]);
+        // By default, UI tests preset some lint levels so that their output is not cluttered
+        // with unrelated warnings. Tests of lint level handling itself opt out with
+        // `no-preset-lint-levels` to see rustc's own defaults.
+        if !self.props.no_preset_lint_levels {
+            // Add `-A unused` before `config` flags and in-test (`props`) flags, so that they can
+            // overwrite this.
+            // Don't allow `unused_attributes` since these are usually actual mistakes, rather than just unused code.
+            if let AllowUnused::Yes = allow_unused {
+                compiler.args(&["-A", "unused", "-W", "unused_attributes"]);
+            }
+
+            // Allow tests to use internal and incomplete features.
+            compiler.args(&["-A", "internal_features"]);
+            compiler.args(&["-A", "incomplete_features"]);
+
+            // Allow tests to have unused parens and braces.
+            // Add #![deny(unused_parens, unused_braces)] to the test file if you want to
+            // test that these lints are working.
+            compiler.args(&["-A", "unused_parens"]);
+            compiler.args(&["-A", "unused_braces"]);
         }
-
-        // Allow tests to use internal and incomplete features.
-        compiler.args(&["-A", "internal_features"]);
-        compiler.args(&["-A", "incomplete_features"]);
-
-        // Allow tests to have unused parens and braces.
-        // Add #![deny(unused_parens, unused_braces)] to the test file if you want to
-        // test that these lints are working.
-        compiler.args(&["-A", "unused_parens"]);
-        compiler.args(&["-A", "unused_braces"]);
 
         if self.props.force_host {
             self.maybe_add_external_args(&mut compiler, &self.config.host_rustcflags);
@@ -2015,6 +2104,7 @@ impl<'test> TestCx<'test> {
             compiler.arg("-Cforce-unwind-tables=yes");
         }
 
+        compiler.arg(edition.to_flag());
         compiler.args(&self.props.compile_flags);
 
         compiler
@@ -2068,23 +2158,6 @@ impl<'test> TestCx<'test> {
                 })
                 .collect(),
             None => Vec::new(),
-        }
-    }
-
-    fn make_cmdline(&self, command: &Command, libpath: &Utf8Path) -> String {
-        use crate::util;
-
-        // Linux and mac don't require adjusting the library search path
-        if cfg!(unix) {
-            format!("{:?}", command)
-        } else {
-            // Build the LD_LIBRARY_PATH variable as it would be seen on the command line
-            // for diagnostic purposes
-            fn lib_path_cmd_prefix(path: &str) -> String {
-                format!("{}=\"{}\"", util::lib_path_env_var(), util::make_new_path(path))
-            }
-
-            format!("{} {:?}", lib_path_cmd_prefix(libpath.as_str()), command)
         }
     }
 
@@ -2241,6 +2314,7 @@ impl<'test> TestCx<'test> {
             Emit::LlvmIr,
             AllowUnused::No,
             LinkToAux::Yes,
+            self.edition(),
             Vec::new(),
         );
 
@@ -2279,11 +2353,6 @@ impl<'test> TestCx<'test> {
 
         // FIXME(jieyouxu): don't pass an empty Path
         self.compose_and_run(filecheck, Utf8Path::new(""), None, None)
-    }
-
-    fn charset() -> &'static str {
-        // FreeBSD 10.1 defaults to GDB 6.1.1 which doesn't support "auto" charset
-        if cfg!(target_os = "freebsd") { "ISO-8859-1" } else { "UTF-8" }
     }
 
     fn get_lines(&self, path: &Utf8Path, mut other_files: Option<&mut Vec<String>>) -> Vec<usize> {
@@ -2417,13 +2486,7 @@ impl<'test> TestCx<'test> {
         let (stderr_kind, stdout_kind) = match output_kind {
             TestOutput::Compile => (
                 if self.force_color_svg() {
-                    if self.config.target.contains("windows") {
-                        // We single out Windows here because some of the CLI coloring is
-                        // specifically changed for Windows.
-                        UI_WINDOWS_SVG
-                    } else {
-                        UI_SVG
-                    }
+                    UI_SVG
                 } else if self.props.stderr_per_bitwidth {
                     &stderr_bits
                 } else {
@@ -3059,8 +3122,13 @@ impl<'test> TestCx<'test> {
     }
 
     fn create_stamp(&self) {
-        let stamp_file_path = stamp_file_path(&self.config, self.testpaths, self.variant);
-        fs::write(&stamp_file_path, compute_stamp_hash(&self.config, self.variant)).unwrap();
+        let stamp_file_path =
+            discovery::stamp_file_path(&self.config, self.testpaths, self.variant);
+        fs::write(
+            &stamp_file_path,
+            compute_stamp_hash(self.config, &self.testpaths.file, self.variant),
+        )
+        .unwrap();
     }
 
     fn init_incremental_test(&self) {
@@ -3149,6 +3217,7 @@ enum AuxType {
     Lib,
     Dylib,
     ProcMacro,
+    Lint,
 }
 
 /// Outcome of comparing a stream to a blessed file,

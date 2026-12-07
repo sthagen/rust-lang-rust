@@ -12,8 +12,8 @@ use crate::relate::RelateResult;
 use crate::relate::combine::PredicateEmittingRelation;
 use crate::solve::{TyOrConstInferVar, VisibleForLeakCheck};
 use crate::{
-    self as ty, Const, Interner, PredicateProxy, Region, TyVid, TypeFoldable, TypeFolder,
-    TypeSuperFoldable, TypeVisitableExt,
+    self as ty, CallerBoundsIterator, Const, Interner, PredicateProxy, Region, TyVid, TypeFoldable,
+    TypeFolder, TypeSuperFoldable, TypeVisitableExt,
 };
 
 mod private {
@@ -57,7 +57,7 @@ impl TypingModeErasedStatus for MayBeErased {}
 /// Hence, `TypingMode` does not implement `Eq`, though [`TypingModeEqWrapper`] is available
 /// in the rare case that you do need this. Most cases where this currently matters is
 /// where we pass typing modes through the query system and want to cache based on it.
-/// See also `#[rustc_must_match_exhaustively]`, which tries to detect non-exhaustive
+/// See also `#[lint::must_match_exhaustively]`, which tries to detect non-exhaustive
 /// matches.
 ///
 /// Since matching on typing mode to single out `Coherence` is so common, and `Coherence`
@@ -67,7 +67,11 @@ impl TypingModeErasedStatus for MayBeErased {}
     feature = "nightly",
     derive(Encodable_NoContext, Decodable_NoContext, StableHash_NoContext)
 )]
-#[cfg_attr(feature = "nightly", rustc_must_match_exhaustively)]
+#[cfg_attr(
+    feature = "nightly",
+    cfg_attr(bootstrap, rustc_must_match_exhaustively),
+    cfg_attr(not(bootstrap), lint::must_match_exhaustively)
+)]
 pub enum TypingMode<I: Interner, S: TypingModeErasedStatus = MayBeErased> {
     /// When checking whether impls overlap, we check whether any obligations
     /// are guaranteed to never hold when unifying the impls. This requires us
@@ -111,16 +115,16 @@ pub enum TypingMode<I: Interner, S: TypingModeErasedStatus = MayBeErased> {
     /// }
     /// ```
     Typeck { defining_opaque_types_and_generators: I::LocalDefIds },
-    /// `PostTypeckUntilBorrowck` is used after `Typeck` has finished, up to and including borrowck,
+    /// `PostTypeckThroughBorrowck` is used after `Typeck` has finished, up to and including borrowck,
     /// for anything that accesses typeck results. This is the behavior that's used mainly in borrowck,
     /// but, for example, also in late lints and other analyses while building MIR. The behavior of
-    /// `PostTypeckUntilBorrowck` is identical to `TypingMode::Typeck` except that the initial value for
+    /// `PostTypeckThroughBorrowck` is identical to `TypingMode::Typeck` except that the initial value for
     /// opaque types is the type computed during HIR typeck with unique unconstrained region inference variables.
     ///
     /// This is currently only used by the new solver as it results in new
     /// non-universal defining uses of opaque types, which is a breaking change.
     /// See tests/ui/impl-trait/non-defining-use/as-projection-term.rs.
-    PostTypeckUntilBorrowck { defining_opaque_types: I::LocalDefIds },
+    PostTypeckThroughBorrowck { defining_opaque_types: I::LocalDefIds },
     /// Any analysis after borrowck for a given body should be able to use all the
     /// hidden types defined by borrowck, without being able to define any new ones.
     ///
@@ -191,8 +195,8 @@ impl<I: Interner> PartialEq for TypingModeEqWrapper<I> {
                 TypingMode::Typeck { defining_opaque_types_and_generators: r },
             ) => l == r,
             (
-                TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: l },
-                TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: r },
+                TypingMode::PostTypeckThroughBorrowck { defining_opaque_types: l },
+                TypingMode::PostTypeckThroughBorrowck { defining_opaque_types: r },
             ) => l == r,
             (
                 TypingMode::PostBorrowck { defined_opaque_types: l },
@@ -208,7 +212,7 @@ impl<I: Interner> PartialEq for TypingModeEqWrapper<I> {
                 TypingMode::Coherence
                 | TypingMode::Reflection
                 | TypingMode::Typeck { .. }
-                | TypingMode::PostTypeckUntilBorrowck { .. }
+                | TypingMode::PostTypeckThroughBorrowck { .. }
                 | TypingMode::PostBorrowck { .. }
                 | TypingMode::PostAnalysis
                 | TypingMode::Codegen
@@ -231,7 +235,7 @@ impl<I: Interner, S: TypingModeErasedStatus> TypingMode<I, S> {
         match self {
             TypingMode::Coherence => true,
             TypingMode::Typeck { .. }
-            | TypingMode::PostTypeckUntilBorrowck { .. }
+            | TypingMode::PostTypeckThroughBorrowck { .. }
             | TypingMode::Reflection
             | TypingMode::PostBorrowck { .. }
             | TypingMode::PostAnalysis
@@ -249,7 +253,7 @@ impl<I: Interner, S: TypingModeErasedStatus> TypingMode<I, S> {
         match self {
             TypingMode::Reflection => true,
             TypingMode::Typeck { .. }
-            | TypingMode::PostTypeckUntilBorrowck { .. }
+            | TypingMode::PostTypeckThroughBorrowck { .. }
             | TypingMode::Coherence
             | TypingMode::PostBorrowck { .. }
             | TypingMode::PostAnalysis
@@ -268,7 +272,7 @@ impl<I: Interner, S: TypingModeErasedStatus> TypingMode<I, S> {
             TypingMode::ErasedNotCoherence(_) => true,
             TypingMode::Coherence
             | TypingMode::Typeck { .. }
-            | TypingMode::PostTypeckUntilBorrowck { .. }
+            | TypingMode::PostTypeckThroughBorrowck { .. }
             | TypingMode::Reflection
             | TypingMode::PostBorrowck { .. }
             | TypingMode::PostAnalysis
@@ -288,8 +292,8 @@ impl<I: Interner> TypingMode<I, MayBeErased> {
             TypingMode::Typeck { defining_opaque_types_and_generators } => {
                 TypingMode::Typeck { defining_opaque_types_and_generators }
             }
-            TypingMode::PostTypeckUntilBorrowck { defining_opaque_types } => {
-                TypingMode::PostTypeckUntilBorrowck { defining_opaque_types }
+            TypingMode::PostTypeckThroughBorrowck { defining_opaque_types } => {
+                TypingMode::PostTypeckThroughBorrowck { defining_opaque_types }
             }
             TypingMode::PostBorrowck { defined_opaque_types } => {
                 TypingMode::PostBorrowck { defined_opaque_types }
@@ -333,7 +337,7 @@ impl<I: Interner> TypingMode<I, CantBeErased> {
         if defining_opaque_types.is_empty() {
             TypingMode::non_body_analysis()
         } else {
-            TypingMode::PostTypeckUntilBorrowck { defining_opaque_types }
+            TypingMode::PostTypeckThroughBorrowck { defining_opaque_types }
         }
     }
 
@@ -354,8 +358,8 @@ impl<I: Interner> From<TypingMode<I, CantBeErased>> for TypingMode<I, MayBeErase
             TypingMode::Typeck { defining_opaque_types_and_generators } => {
                 TypingMode::Typeck { defining_opaque_types_and_generators }
             }
-            TypingMode::PostTypeckUntilBorrowck { defining_opaque_types } => {
-                TypingMode::PostTypeckUntilBorrowck { defining_opaque_types }
+            TypingMode::PostTypeckThroughBorrowck { defining_opaque_types } => {
+                TypingMode::PostTypeckThroughBorrowck { defining_opaque_types }
             }
             TypingMode::PostBorrowck { defined_opaque_types } => {
                 TypingMode::PostBorrowck { defined_opaque_types }
@@ -534,6 +538,7 @@ pub trait InferCtxtLike: Sized {
     fn register_solver_region_constraint(
         &self,
         c: crate::region_constraint::RegionConstraint<Self::Interner>,
+        vis: VisibleForLeakCheck,
         span: <Self::Interner as Interner>::Span,
     );
 
@@ -600,7 +605,7 @@ where
     Infcx: InferCtxtLike<Interner = I>,
 {
     // Iterate through all goals in param_env to find the one that has the same symbol.
-    for clause in param_env.caller_bounds() {
+    for clause in param_env.caller_bounds().non_trait_clauses().iter() {
         if let ty::ClauseKind::UnstableFeature(sym) = clause.kind().skip_binder() {
             if sym == symbol {
                 return true;
@@ -627,7 +632,7 @@ where
     match infcx.typing_mode_raw().assert_not_erased() {
         TypingMode::Coherence
         | TypingMode::Typeck { .. }
-        | TypingMode::PostTypeckUntilBorrowck { .. }
+        | TypingMode::PostTypeckThroughBorrowck { .. }
         | TypingMode::Reflection
         | TypingMode::PostBorrowck { .. }
         | TypingMode::PostAnalysis => infcx.cx().features().feature_bound_holds_in_crate(symbol),

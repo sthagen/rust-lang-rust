@@ -171,6 +171,7 @@ impl<'a> Sugg<'a> {
             | ExprKind::Tup(..)
             | ExprKind::Use(..)
             | ExprKind::Err(_)
+            | ExprKind::RawHandle(..)
             | ExprKind::UnsafeBinderCast(..)
             | ExprKind::Match(_, _,
                 MatchSource::AwaitDesugar | MatchSource::TryDesugar(_) | MatchSource::FormatArgs
@@ -248,8 +249,9 @@ impl<'a> Sugg<'a> {
             | ast::ExprKind::Array(..)
             | ast::ExprKind::While(..)
             | ast::ExprKind::Await(..)
-            | ast::ExprKind::GcaMacro(..)
+            | ast::ExprKind::Gca(..)
             | ast::ExprKind::Err(_)
+            | ast::ExprKind::RawHandle(..)
             | ast::ExprKind::Dummy
             | ast::ExprKind::UnsafeBinderCast(..) => Sugg::NonParen(snippet(expr.span)),
             ast::ExprKind::Range(ref lhs, ref rhs, limits) => Sugg::BinOp(
@@ -391,6 +393,7 @@ impl<'a> Sugg<'a> {
         }
     }
 
+    /// Format this suggestion into a [`String`] to be displayed to the user.
     pub fn into_string(self) -> String {
         match self {
             Sugg::NonParen(p) | Sugg::MaybeParen(p) => p.into_owned(),

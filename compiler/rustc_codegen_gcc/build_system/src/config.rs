@@ -6,6 +6,7 @@ use std::{env as std_env, fs};
 use boml::Toml;
 use boml::types::TomlValue;
 
+use crate::cli::ArgsHandler;
 use crate::utils::{
     create_dir, create_symlink, get_os_name, get_sysroot_dir, run_command_with_output,
     rustc_version_info, split_args,
@@ -18,15 +19,6 @@ pub enum Channel {
     Release,
 }
 
-impl Channel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Debug => "debug",
-            Self::Release => "release",
-        }
-    }
-}
-
 fn failed_config_parsing(config_file: &Path, err: &str) -> Result<ConfigFile, String> {
     Err(format!("Failed to parse `{}`: {}", config_file.display(), err))
 }
@@ -35,6 +27,8 @@ fn failed_config_parsing(config_file: &Path, err: &str) -> Result<ConfigFile, St
 pub struct ConfigFile {
     gcc_path: Option<String>,
     download_gccjit: Option<bool>,
+    backend_path: Option<String>,
+    sysroot_path: Option<String>,
 }
 
 impl ConfigFile {
@@ -66,6 +60,24 @@ impl ConfigFile {
                         "Expected a boolean for `download-gccjit`",
                     );
                 }
+                ("backend-path", TomlValue::String(value)) => {
+                    config.backend_path = Some(value.as_str().to_string())
+                }
+                ("backend-path", _) => {
+                    return failed_config_parsing(
+                        config_file,
+                        "Expected a string for `backend-path`",
+                    );
+                }
+                ("sysroot-path", TomlValue::String(value)) => {
+                    config.sysroot_path = Some(value.as_str().to_string())
+                }
+                ("sysroot-path", _) => {
+                    return failed_config_parsing(
+                        config_file,
+                        "Expected a string for `sysroot-path`",
+                    );
+                }
                 _ => return failed_config_parsing(config_file, &format!("Unknown key `{key}`")),
             }
         }
@@ -92,6 +104,15 @@ impl ConfigFile {
             }
             _ => {}
         }
+        for path in
+            [config.backend_path.as_mut(), config.sysroot_path.as_mut()].into_iter().flatten()
+        {
+            *path = Path::new(path)
+                .canonicalize()
+                .map_err(|err| format!("Failed to get absolute path of `{path}`: {err:?}"))?
+                .display()
+                .to_string();
+        }
         Ok(config)
     }
 }
@@ -111,6 +132,8 @@ pub struct ConfigInfo {
     pub cg_backend_path: String,
     pub sysroot_path: String,
     pub gcc_path: Option<String>,
+    /// Exported as `GCC_EXEC_PREFIX` to the commands run with the environment built by `setup`.
+    pub gcc_exec_prefix: Option<String>,
     config_file: Option<String>,
     // This is used in particular in rust compiler bootstrap because it doesn't run at the root
     // of the `cg_gcc` folder, making it complicated for us to get access to local files we need
@@ -121,80 +144,55 @@ pub struct ConfigInfo {
     pub no_download: bool,
     pub no_default_features: bool,
     pub backend: Option<String>,
+    /// A prebuilt backend dylib to use instead of building this repository.
+    pub prebuilt_backend_path: Option<String>,
+    /// A prebuilt sysroot to use instead of building one with the backend.
+    pub prebuilt_sysroot_path: Option<String>,
     pub features: Vec<String>,
 }
 
 impl ConfigInfo {
-    /// Returns `true` if the argument was taken into account.
-    pub fn parse_argument(
-        &mut self,
-        arg: &str,
-        args: &mut impl Iterator<Item = String>,
-    ) -> Result<bool, String> {
-        match arg {
-            "--features" => {
-                if let Some(arg) = args.next() {
-                    self.features.push(arg);
-                } else {
-                    return Err("Expected a value after `--features`, found nothing".to_string());
-                }
-            }
-            "--target" => {
-                if let Some(arg) = args.next() {
-                    self.target = arg;
-                } else {
-                    return Err("Expected a value after `--target`, found nothing".to_string());
-                }
-            }
-            "--target-triple" => match args.next() {
-                Some(arg) if !arg.is_empty() => self.target_triple = arg.to_string(),
-                _ => {
-                    return Err(
-                        "Expected a value after `--target-triple`, found nothing".to_string()
-                    );
-                }
-            },
-            "--out-dir" => match args.next() {
-                Some(arg) if !arg.is_empty() => {
-                    self.cargo_target_dir = arg.to_string();
-                }
-                _ => return Err("Expected a value after `--out-dir`, found nothing".to_string()),
-            },
-            "--config-file" => match args.next() {
-                Some(arg) if !arg.is_empty() => {
-                    self.config_file = Some(arg.to_string());
-                }
-                _ => {
-                    return Err("Expected a value after `--config-file`, found nothing".to_string());
-                }
-            },
-            "--release-sysroot" => self.sysroot_release_channel = true,
-            "--release" => self.channel = Channel::Release,
-            "--sysroot-panic-abort" => self.sysroot_panic_abort = true,
-            "--gcc-path" => match args.next() {
-                Some(arg) if !arg.is_empty() => {
-                    self.gcc_path = Some(arg);
-                }
-                _ => {
-                    return Err("Expected a value after `--gcc-path`, found nothing".to_string());
-                }
-            },
-            "--cg_gcc-path" => match args.next() {
-                Some(arg) if !arg.is_empty() => {
-                    self.cg_gcc_path = Some(arg.into());
-                }
-                _ => {
-                    return Err("Expected a value after `--cg_gcc-path`, found nothing".to_string());
-                }
-            },
-            "--use-backend" => match args.next() {
-                Some(backend) if !backend.is_empty() => self.backend = Some(backend),
-                _ => return Err("Expected an argument after `--use-backend`, found nothing".into()),
-            },
-            "--no-default-features" => self.no_default_features = true,
-            _ => return Ok(false),
-        }
-        Ok(true)
+    pub fn args() -> ArgsHandler<ConfigInfo> {
+        ArgsHandler::<ConfigInfo>::new("config")
+            .with_arg("--features", "Add a new feature [arg]", |obj, arg| {
+                obj.features.push(arg);
+            })
+            .with_arg("--target", "Set the target to [arg]", |obj, arg| {
+                obj.target = arg;
+            })
+            .with_arg("--target-triple", "Set the target triple to [arg]", |obj, arg| {
+                obj.target_triple = arg;
+            })
+            .with_arg("--out-dir", "Location where the files will be generated", |obj, arg| {
+                obj.cargo_target_dir = arg;
+            })
+            .with_arg("--config-file", "Location of the config file to be used", |obj, arg| {
+                obj.config_file = Some(arg);
+            })
+            .with_flag("--release-sysroot", "Build the sysroot in release mode. Only used when the sysroot is built", |obj| {
+                obj.sysroot_release_channel = true;
+            })
+            .with_flag("--release", "Build backend in release mode with optimized dependencies", |obj| {
+                obj.channel = Channel::Release;
+            })
+            .with_flag("--sysroot-panic-abort", "Build the sysroot with `-Cpanic=abort` (no unwinding). Only used when the sysroot is built", |obj| {
+                obj.sysroot_panic_abort = true;
+            })
+            .with_arg("--gcc-path", "Location of the GCC root folder", |obj, arg| {
+                obj.gcc_path = Some(arg);
+            })
+            .with_arg("--gcc-exec-prefix", "Set `GCC_EXEC_PREFIX` for the commands run by the build system", |obj, arg| {
+                obj.gcc_exec_prefix = Some(arg);
+            })
+            .with_arg("--cg_gcc-path", "Location of the rustc_codegen_gcc root folder (used when ran from another directory)", |obj, arg| {
+                obj.cg_gcc_path = Some(arg.into());
+            })
+            .with_arg("--use-backend", "Useful only for rustc testsuite", |obj, arg| {
+                obj.backend = Some(arg);
+            })
+            .with_flag("--no-default-features", "Add `--no-default-features` flag to cargo commands", |obj| {
+                obj.no_default_features = true;
+            })
     }
 
     pub fn rustc_command_vec(&self) -> Vec<&dyn AsRef<OsStr>> {
@@ -292,7 +290,24 @@ impl ConfigInfo {
             Some(config_file) => config_file.into(),
             None => self.compute_path("config.toml"),
         };
-        let ConfigFile { gcc_path, download_gccjit } = ConfigFile::new(&config_file)?;
+        let ConfigFile { gcc_path, download_gccjit, backend_path, sysroot_path } =
+            ConfigFile::new(&config_file)?;
+        if let Some(backend_path) = &backend_path {
+            println!(
+                "Backend path retrieved from `{}`. Using `{}` instead of building the backend",
+                config_file.display(),
+                backend_path
+            );
+        }
+        if let Some(sysroot_path) = &sysroot_path {
+            println!(
+                "Sysroot path retrieved from `{}`. Using `{}` instead of building the sysroot",
+                config_file.display(),
+                sysroot_path
+            );
+        }
+        self.prebuilt_backend_path = backend_path;
+        self.prebuilt_sysroot_path = sysroot_path;
 
         if let Some(true) = download_gccjit {
             self.download_gccjit_if_needed()?;
@@ -329,6 +344,9 @@ impl ConfigInfo {
             String::new()
         };
         env.insert("GCC_PATH".to_string(), gcc_path.clone());
+        if let Some(gcc_exec_prefix) = &self.gcc_exec_prefix {
+            env.insert("GCC_EXEC_PREFIX".to_string(), gcc_exec_prefix.clone());
+        }
 
         if self.cargo_target_dir.is_empty() {
             match env.get("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
@@ -381,14 +399,19 @@ impl ConfigInfo {
         };
 
         let mut rustflags = Vec::new();
-        self.cg_backend_path = current_dir
-            .join("target")
-            .join(channel)
-            .join(format!("librustc_codegen_gcc.{}", self.dylib_ext))
-            .display()
-            .to_string();
-        self.sysroot_path =
-            current_dir.join(get_sysroot_dir()).join("sysroot").display().to_string();
+        self.cg_backend_path = match &self.prebuilt_backend_path {
+            Some(backend_path) => backend_path.clone(),
+            None => current_dir
+                .join("target")
+                .join(channel)
+                .join(format!("librustc_codegen_gcc.{}", self.dylib_ext))
+                .display()
+                .to_string(),
+        };
+        self.sysroot_path = match &self.prebuilt_sysroot_path {
+            Some(sysroot_path) => sysroot_path.clone(),
+            None => current_dir.join(get_sysroot_dir()).join("sysroot").display().to_string(),
+        };
         if let Some(backend) = &self.backend {
             // This option is only used in the rust compiler testsuite. The sysroot is handled
             // by its build system directly so no need to set it ourselves.
@@ -457,22 +480,6 @@ impl ConfigInfo {
         }
         Ok(())
     }
-
-    pub fn show_usage() {
-        println!(
-            "    --features [arg]       : Add a new feature [arg]
-    --target-triple [arg]  : Set the target triple to [arg]
-    --target [arg]         : Set the target to [arg]
-    --release              : Build backend in release mode with optimized dependencies
-    --out-dir              : Location where the files will be generated
-    --config-file          : Location of the config file to be used
-    --gcc-path             : Location of the GCC root folder
-    --cg_gcc-path          : Location of the rustc_codegen_gcc root folder (used
-                             when ran from another directory)
-    --no-default-features  : Add `--no-default-features` flag to cargo commands
-    --use-backend          : Useful only for rustc testsuite"
-        );
-    }
 }
 
 fn download_gccjit(
@@ -534,4 +541,43 @@ to `download-gccjit = false` and set `gcc-path` to the appropriate directory."
         );
     }
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CliParsing;
+
+    fn parse_config_arguments(arguments: &[&str]) -> Result<ConfigInfo, String> {
+        match ConfigInfo::args()
+            .parse_args(arguments.iter().map(|argument| argument.to_string()))?
+        {
+            CliParsing::Parsed(config) => Ok(config),
+            CliParsing::HelpDisplayed => panic!("`--help` was not passed"),
+        }
+    }
+
+    #[test]
+    fn test_parse_gcc_exec_prefix() {
+        let config = parse_config_arguments(&["--gcc-exec-prefix", "/usr/lib/gcc/"]).unwrap();
+        assert_eq!(config.gcc_exec_prefix.as_deref(), Some("/usr/lib/gcc/"));
+        assert_eq!(parse_config_arguments(&[]).unwrap().gcc_exec_prefix, None);
+
+        // An empty prefix breaks GCC, so it is rejected like a missing one.
+        assert!(parse_config_arguments(&["--gcc-exec-prefix"]).is_err());
+        assert!(parse_config_arguments(&["--gcc-exec-prefix", ""]).is_err());
+    }
+
+    #[test]
+    fn test_setup_exports_gcc_exec_prefix() {
+        let mut config = parse_config_arguments(&["--gcc-exec-prefix", "/usr/lib/gcc/"]).unwrap();
+        let mut env = HashMap::new();
+        config.setup(&mut env, true, false).unwrap();
+        assert_eq!(env.get("GCC_EXEC_PREFIX").map(String::as_str), Some("/usr/lib/gcc/"));
+
+        let mut config = ConfigInfo::default();
+        let mut env = HashMap::from([("GCC_EXEC_PREFIX".to_string(), "/inherited/".to_string())]);
+        config.setup(&mut env, true, false).unwrap();
+        assert_eq!(env.get("GCC_EXEC_PREFIX").map(String::as_str), Some("/inherited/"));
+    }
 }

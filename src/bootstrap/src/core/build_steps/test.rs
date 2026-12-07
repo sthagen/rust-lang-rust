@@ -898,6 +898,10 @@ impl CommandLineStep for Priroda {
     fn run(self, builder: &Builder<'_>) {
         let host = builder.sess.host_target;
         let target = self.target;
+        if target != host {
+            builder.info(&format!("skipping Priroda tests for non-host target {target}"));
+            return;
+        }
         let stage = builder.top_stage;
 
         // Priroda tests run under Miri, so reuse the Miri binary and sysroot.
@@ -915,10 +919,11 @@ impl CommandLineStep for Priroda {
             Mode::ToolRustcPrivate,
             host,
             Kind::Test,
-            "src/tools/miri/priroda",
+            "src/tools/miri",
             SourceType::InTree,
-            &[],
+            &["priroda".into()],
         );
+        cargo.args(["--test", "priroda"]);
 
         cargo.add_rustc_lib_path(builder);
 
@@ -926,7 +931,8 @@ impl CommandLineStep for Priroda {
 
         cargo.env("MIRI_SYSROOT", &miri_sysroot);
         cargo.env("MIRI_HOST_SYSROOT", &host_sysroot);
-        cargo.env("MIRI_TEST_TARGET", target.rustc_target_arg());
+        // Keep `MIRI_TEST_TARGET` unset so the harness doesn't invoke `rustc` from `PATH`.
+        cargo.env_remove("MIRI_TEST_TARGET");
 
         {
             let _guard = builder.msg_test("priroda", target, target_compiler.stage);
@@ -1070,12 +1076,17 @@ pub struct IntrinsicTest {
     host: TargetSelection,
 }
 
+impl IntrinsicTest {
+    const ALIAS: &'static str = "stdarch-intrinsic-test";
+}
+
 impl CommandLineStep for IntrinsicTest {
     type Output = ();
     const IS_HOST: bool = true;
 
     fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.alias("intrinsic-test")
+        // Not using a path since we don't want this to be part of `./x test library`.
+        run.alias(Self::ALIAS)
     }
 
     fn is_default_step(_builder: &Builder<'_>) -> bool {
@@ -1086,12 +1097,12 @@ impl CommandLineStep for IntrinsicTest {
         let target = run.target;
         let builder = run.builder;
 
-        let is_explicit =
-            builder.config.paths.iter().any(|p| p.to_string_lossy() == "intrinsic-test");
+        let is_explicit = builder.config.paths.iter().any(|p| p.to_string_lossy() == Self::ALIAS);
 
         if target.contains("x86_64-unknown-linux") && builder.config.sde.is_none() && is_explicit {
             panic!(
-                "SDE is required to run intrinsic-test. Please configure `build.sde` in config.toml."
+                "SDE is required to run {}. Please configure `build.sde` in config.toml.",
+                Self::ALIAS
             );
         }
 
@@ -1299,6 +1310,7 @@ impl CommandLineStep for StdarchGenCheck {
         run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lsx")]);
         run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lasx")]);
         run_gen("-p", "stdarch-gen-hexagon", &[]);
+        run_gen("-p", "stdarch-gen-riscv", &[]);
     }
 }
 
@@ -2393,6 +2405,12 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
             builder.ensure(compile::Rustc::new(test_compiler, target));
         }
 
+        let lint_driver_compiler = query_compiler.unwrap_or(test_compiler);
+        if suite == "ui-fulldeps" {
+            builder.std(lint_driver_compiler, target);
+            builder.std(lint_driver_compiler, lint_driver_compiler.host);
+        }
+
         // Build the standard library for wasm32-wasip2 (current target for wasm proc macros).
         if builder.config.wasm_proc_macros {
             builder.ensure(compile::Std::new(
@@ -2466,6 +2484,17 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
         cmd.arg("--compile-lib-path").arg(builder.rustc_libdir(test_compiler));
         cmd.arg("--run-lib-path").arg(builder.sysroot_target_libdir(test_compiler, target));
         cmd.arg("--rustc-path").arg(builder.rustc(test_compiler));
+        if suite == "ui-fulldeps" {
+            let lint_driver: PathBuf = builder
+                .ensure(tool::CompiletestLintDriver {
+                    compiler: test_compiler,
+                    target: test_compiler.host,
+                })
+                .tool_path;
+            cmd.arg("--rustc-lint-driver-path").arg(lint_driver);
+            cmd.arg("--rustc-lint-driver-lib-path").arg(builder.rustc_libdir(lint_driver_compiler));
+            cmd.arg("--rustc-lint-driver-sysroot").arg(builder.sysroot(lint_driver_compiler));
+        }
         if let Some(query_compiler) = query_compiler {
             cmd.arg("--query-rustc-path").arg(builder.rustc(query_compiler));
             cmd.arg("--query-rustc-lib-path").arg(builder.rustc_libdir(query_compiler));
@@ -2622,6 +2651,10 @@ Please disable assertions with `rust.debug-assertions = false`.
 
         if builder.sess.config.llvm_offload {
             cmd.arg("--has-offload");
+        }
+
+        if builder.sess.config.llvm_tpde {
+            cmd.arg("--has-tpde");
         }
 
         if builder.config.cmd.bless() {
@@ -2969,6 +3002,10 @@ Please disable assertions with `rust.debug-assertions = false`.
             // Note that if we encounter `PATH` we make sure to append to our own `PATH`
             // rather than stomp over it.
             if !builder.config.dry_run() && target.is_msvc() {
+                // Update VSCMD_ARG_TGT_ARCH when cross compiling to i686-msvc
+                if std::env::var_os("VSCMD_ARG_TGT_ARCH").is_some() && target.contains("i686") {
+                    cmd.env("VSCMD_ARG_TGT_ARCH", "x86");
+                }
                 for (k, v) in builder.cc[&target].env() {
                     if k != "PATH" {
                         cmd.env(k, v);
@@ -3390,7 +3427,7 @@ fn markdown_test(builder: &Builder<'_>, compiler: Compiler, markdown: &Path) -> 
     builder.do_if_verbose(|| println!("doc tests for: {}", markdown.display()));
     let mut cmd = builder.rustdoc_cmd(compiler);
     builder.add_rust_test_threads(&mut cmd);
-    // FIXME(#160895): While the new solver is enabled by default on nightly,
+    // FIXME(#160895): While the new solver is already enabled by default,
     // we don't want to use it in our tests for now.
     cmd.arg("-Znext-solver=coherence");
     // allow for unstable options such as new editions
@@ -3479,7 +3516,7 @@ fn run_cargo_test<'a>(
         _ => compiler.stage + 1,
     };
 
-    // FIXME(#160895): While the new solver is enabled by default on nightly,
+    // FIXME(#160895): While the new solver is already enabled by default,
     // we don't want to use it in our tests for now.
     cargo.rustdocflag("-Znext-solver=coherence");
 
@@ -3560,6 +3597,18 @@ fn prepare_cargo_test(
         helpers::add_dylib_path(dylib_paths, &mut cargo);
     }
 
+    add_cargo_target_runner(&mut cargo, target, builder);
+
+    cargo
+}
+
+/// Tells cargo how to execute binaries built for `target`, e.g. under an emulator or on a remote
+/// device.
+fn add_cargo_target_runner(
+    cargo: &mut BootstrapCommand,
+    target: TargetSelection,
+    builder: &Builder<'_>,
+) {
     if builder.remote_tested(target) {
         cargo.env(
             format!("CARGO_TARGET_{}_RUNNER", envify(&target.triple)),
@@ -3568,8 +3617,6 @@ fn prepare_cargo_test(
     } else if let Some(tool) = builder.runner(target) {
         cargo.env(format!("CARGO_TARGET_{}_RUNNER", envify(&target.triple)), tool);
     }
-
-    cargo
 }
 
 /// Runs `cargo test` for standard library crates.
@@ -3732,6 +3779,108 @@ impl CommandLineStep for Crate {
             description.push_str("in Miri");
         }
         run_cargo_test(cargo, &[], &crates, &*description, target, builder, record_failed_tests);
+    }
+}
+
+/// Test compiler-builtins via its testcrate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompilerBuiltins {
+    compiler: Compiler,
+    target: TargetSelection,
+}
+
+impl CommandLineStep for CompilerBuiltins {
+    type Output = ();
+
+    fn is_default_step(_builder: &Builder<'_>) -> bool {
+        true
+    }
+
+    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
+        run.alias("compiler-builtins")
+    }
+
+    fn make_run(run: RunConfig<'_>) {
+        let builder = run.builder;
+        let host = run.build_triple();
+        let compiler = builder.compiler(builder.top_stage, host);
+
+        builder.ensure(CompilerBuiltins { compiler, target: run.target });
+    }
+
+    fn run(self, builder: &Builder<'_>) -> Self::Output {
+        let compiler = self.compiler;
+        let target = self.target;
+        let record_failed_tests = builder.ensure(SetupFailedTestsFile);
+
+        builder.ensure(compile::Std::new(compiler, compiler.host));
+        builder.ensure(compile::Std::new(compiler, target));
+
+        const COMPILER_BUILTINS_ALLOW_FEATURES: &[&str] = &[
+            // tidy-alphabetical-start
+            "abi_custom",
+            "asm_experimental_arch",
+            "cfg_target_has_atomic",
+            "compiler_builtins",
+            "compiler_builtins_lib",
+            "complex_numbers",
+            "core_intrinsics",
+            "decl_macro",
+            "f16",
+            "f128",
+            "lang_items",
+            "linkage",
+            "macro_metavar_expr_concat",
+            "repr_simd",
+            "rustc_attrs",
+            "rustc_private",
+            "wasm_numeric_instr",
+            // tidy-alphabetical-end
+        ];
+
+        let make_cargo = |f: fn(&mut builder::Cargo) -> &mut builder::Cargo| {
+            let mut cargo = builder::Cargo::new(
+                builder,
+                compiler,
+                Mode::ToolStd,
+                SourceType::InTree,
+                target,
+                Kind::Test,
+            );
+            // We have to run from the root directory to make offline builds work.
+            // We have to use the combined vendored dependencies
+            // from the `default_paths_to_vendor` function, rather than only the vendored
+            // dependencies of the standard library, which do not contain compiler-builtins
+            // dependencies.
+            cargo.arg("--manifest-path");
+            cargo.arg(builder.src.join("library").join("compiler-builtins").join("Cargo.toml"));
+            cargo.allow_features(&COMPILER_BUILTINS_ALLOW_FEATURES.join(","));
+            f(&mut cargo);
+            cargo
+        };
+
+        // Most tests are in the builtins-test crate.
+        let crates = ["compiler_builtins".to_string(), "builtins-test".to_string()];
+        let cargo = make_cargo(|c| c);
+        run_cargo_test(
+            cargo,
+            &[],
+            &crates,
+            "compiler-builtins",
+            target,
+            builder,
+            record_failed_tests.clone(),
+        );
+        let cargo = make_cargo(|c| c.arg("--features=c"));
+        run_cargo_test(
+            cargo,
+            &[],
+            &crates,
+            "compiler-builtins --features c",
+            target,
+            builder,
+            record_failed_tests,
+        );
     }
 }
 
@@ -4145,9 +4294,6 @@ impl CommandLineStep for Bootstrap {
         let build_compiler = builder.compiler(0, host);
         let record_failed_tests = builder.ensure(SetupFailedTestsFile);
 
-        // Some tests require cargo submodule to be present.
-        builder.sess.require_submodule("src/tools/cargo", None);
-
         let mut cargo = tool::prepare_tool_cargo(
             builder,
             build_compiler,
@@ -4169,10 +4315,9 @@ impl CommandLineStep for Bootstrap {
             .env("RUSTC_BOOTSTRAP", "1");
 
         if builder.config.cmd.bless() {
-            // Tell `insta` to automatically bless any failing `.snap` files.
-            // Unlike compiletest blessing, the tests might still report failure.
-            // Does not bless inline snapshots.
-            cargo.env("INSTA_UPDATE", "always");
+            // Tell `expect-test` to automatically bless any failing `.snap` files
+            // and inline snapshots.
+            cargo.env("UPDATE_EXPECT", "1");
         }
 
         run_cargo_test(cargo, &[], &[], None, host, builder, record_failed_tests);
@@ -4690,7 +4835,7 @@ pub struct TestFloatParse {
 
 impl CommandLineStep for TestFloatParse {
     type Output = ();
-    const IS_HOST: bool = true;
+    const IS_HOST: bool = false;
 
     fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
         run.path("src/tools/test-float-parse")
@@ -4701,8 +4846,15 @@ impl CommandLineStep for TestFloatParse {
     }
 
     fn make_run(run: RunConfig<'_>) {
-        run.builder.ensure(Self {
-            build_compiler: get_compiler_to_test(run.builder, run.target),
+        let builder = run.builder;
+
+        // Other targets usually run under an emulator, which is too slow to do by default.
+        if run.target != run.build_triple() && !builder.was_invoked_explicitly::<Self>(Kind::Test) {
+            return;
+        }
+
+        builder.ensure(Self {
+            build_compiler: builder.compiler(builder.top_stage, run.build_triple()),
             target: run.target,
         });
     }
@@ -4714,6 +4866,8 @@ impl CommandLineStep for TestFloatParse {
         // Build the standard library that will be tested, and a stdlib for host code
         builder.std(build_compiler, target);
         builder.std(build_compiler, builder.host_target);
+        // Start the emulator or remote test server, if the tests need one.
+        builder.ensure(RemoteCopyLibs { build_compiler, target });
         let record_failed_tests = builder.ensure(SetupFailedTestsFile);
 
         // Run any unit tests in the crate
@@ -4756,7 +4910,13 @@ impl CommandLineStep for TestFloatParse {
             cargo_run.args(["--", "--skip-huge"]);
         }
 
-        cargo_run.into_cmd().run(builder);
+        let mut cargo_run = cargo_run.into_cmd();
+        add_cargo_target_runner(&mut cargo_run, target, builder);
+        cargo_run.run(builder);
+    }
+
+    fn metadata(&self) -> Option<StepMetadata> {
+        Some(StepMetadata::test("test-float-parse", self.target))
     }
 }
 

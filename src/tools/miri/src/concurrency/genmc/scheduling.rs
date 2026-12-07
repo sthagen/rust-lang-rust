@@ -1,7 +1,7 @@
 use genmc_sys::{ActionKind, ExecutionStatus};
 use rustc_data_structures::either::Either;
 use rustc_middle::mir::TerminatorKind;
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::ty::{self, Intrinsic, Ty};
 
 use super::GenmcCtx;
 use crate::{
@@ -49,7 +49,7 @@ fn get_next_instruction_kind<'tcx>(
         // Statements can't be atomic.
         return interp_ok(NonAtomic);
     }
-    match &basic_block.terminator().kind {
+    match &basic_block.terminator.kind {
         // All atomics are modeled as function calls to intrinsic functions.
         // The one exception is thread joining, but those are also calls.
         TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } =>
@@ -74,7 +74,7 @@ fn get_function_kind<'tcx>(
             // these calls are not *that* common.
             return interp_ok(MaybeAtomic(ActionKind::Load));
         }
-        // NOTE: Functions intercepted by Miri in `concurrency/genmc/intercep.rs` must also be added here.
+        // NOTE: Functions intercepted by Miri in `concurrency/genmc/shims.rs` must also be added here.
         // Such intercepted functions, like `sys::Mutex::lock`, should be treated as atomics to ensure we call the scheduler when we encounter one of them.
         // These functions must also be classified whether they may have load semantics.
         if ecx.tcx.is_diagnostic_item(sym::sys_mutex_lock, callee_def_id)
@@ -87,8 +87,8 @@ fn get_function_kind<'tcx>(
         // The next step is a call to a regular Rust function.
         return interp_ok(NonAtomic);
     };
-    let intrinsic_name = intrinsic_def.name.as_str();
-    let Some(suffix) = intrinsic_name.strip_prefix("atomic_") else {
+    let name = if let Intrinsic::Rustc(name) = intrinsic_def.name { Some(name) } else { None };
+    let Some(suffix) = name.as_ref().and_then(|name| name.as_str().strip_prefix("atomic_")) else {
         return interp_ok(NonAtomic); // Non-atomic intrinsic, so guaranteed not an atomic load
     };
     // `atomic_store`, `atomic_fence` and `atomic_singlethreadfence` are not considered loads.
@@ -128,7 +128,7 @@ impl GenmcCtx {
                     "If the execution is finished, we should have a return value from the program.",
                 );
                 throw_machine_stop!(TerminationInfo::Exit {
-                    code: exit_status.exit_code,
+                    exit_code: exit_status.exit_code,
                     leak_check: matches!(exit_status.exit_type, super::ExitType::MainThreadFinish),
                 });
             }

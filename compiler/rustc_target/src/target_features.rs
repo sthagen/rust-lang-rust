@@ -46,7 +46,7 @@ use rustc_span::{Symbol, sym};
 use crate::spec::{Arch, FloatAbi, LlvmAbi, RustcAbi, Target};
 
 /// Features that control behaviour of rustc, rather than the codegen. Not to be included in
-/// `cfg(target_feature)`, `sess.internal_target_features`, or the backend's feature list.
+/// `cfg(target_feature)`, `sess.rust_target_features`, or the backend's feature list.
 /// These exist globally and are not in the target-specific lists below.
 pub const RUSTC_SPECIFIC_FEATURES: &[&str] = &["crt-static"];
 
@@ -77,12 +77,15 @@ pub enum Stability {
     /// features are actually ABI configuration flags (such as "soft-float" on many targets).
     ///
     /// However, "internal" target features can still sometimes be enabled or disabled via
-    /// `-Ctarget-cpu` or Rust/LLVM target feature implications. Make sure nothing implies this
-    /// target feature and nothing is implied by this target feature (except for other internal-only
-    /// features). Ideally, ABI-relevant target features are pinned down (marked as required or
-    /// incompatible) in [`Target::abi_required_features`].
+    /// `-Ctarget-cpu` or Rust/LLVM target feature implications. See `target_modifier` below for how
+    /// to protect ABI-relevant target features.
     InternalOnly {
         reason: &'static str,
+        /// Whether this target feature must be consistent across all crates in a crate graph. If
+        /// this is false, then either it should be fine for the target feature to differ across
+        /// crates, or the target feature is set by another flag that's already a target modifier,
+        /// or it needs to be pinned down via [`Target::abi_required_features`].
+        target_modifier: bool,
         /// True if this is always an error, false if this can be reported as a warning when set via
         /// `-Ctarget-feature` (and a hard error when set via `#[target_feature]`).
         hard_error: bool,
@@ -101,6 +104,11 @@ impl Stability {
                 | Stability::CfgStableToggleUnstable { .. }
                 | Stability::Unstable { .. }
         )
+    }
+
+    /// Returns whether this target feature is to be treated as a target modifier.
+    pub fn is_target_modifier(&self) -> bool {
+        matches!(self, Stability::InternalOnly { target_modifier: true, .. })
     }
 
     /// Returns the nightly feature that is required to toggle this target feature via
@@ -145,7 +153,7 @@ impl Stability {
             Stability::Unstable(_)
             | Stability::CfgStableToggleUnstable(_)
             | Stability::Stable { .. } => Ok(()),
-            Stability::InternalOnly { reason, hard_error: _ } => Err(reason),
+            Stability::InternalOnly { reason, .. } => Err(reason),
         }
     }
 }
@@ -164,9 +172,9 @@ static ARM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("aes", Unstable(sym::arm_target_feature), &["neon"]),
     (
         "atomics-32",
-        // Not implied by any CPU model or other feature.
         Stability::InternalOnly {
             reason: "unsound because it changes the ABI of atomic operations",
+            target_modifier: true,
             hard_error: false,
         },
         &[],
@@ -255,12 +263,15 @@ static AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // We forbid directly toggling just `fp-armv8`; it must be toggled with `neon`.
     (
         "fp-armv8",
-        // Pinned down by [`Target::abi_required_features`] when needed.
-        Stability::InternalOnly { reason: "Rust ties `fp-armv8` to `neon`", hard_error: false },
+        Stability::InternalOnly {
+            reason: "unsound because it changes the ABI of float types",
+            target_modifier: true,
+            hard_error: false,
+        },
         &[],
     ),
     // FEAT_FP8
-    ("fp8", Unstable(sym::aarch64_unstable_target_feature), &["faminmax", "lut", "bf16"]),
+    ("fp8", Unstable(sym::aarch64_unstable_target_feature), &["neon"]),
     // FEAT_FP8DOT2
     ("fp8dot2", Unstable(sym::aarch64_unstable_target_feature), &["fp8dot4"]),
     // FEAT_FP8DOT4
@@ -323,8 +334,13 @@ static AARCH64_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("rdm", Stable, &["neon"]),
     (
         "reserve-x18",
-        // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
-        InternalOnly { reason: "use `-Zfixed-x18` compiler flag instead", hard_error: false },
+        InternalOnly {
+            reason: "use `-Zfixed-x18` compiler flag instead",
+            // The compiler flag is already a target modifier so we don't need to track this again.
+            // Cannot be implicitly toggled via implications or CPU models.
+            target_modifier: false,
+            hard_error: false,
+        },
         &[],
     ),
     // FEAT_SB
@@ -507,27 +523,33 @@ static X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("rdseed", Stable, &[]),
     (
         "retpoline-external-thunk",
-        // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline-external-thunk` compiler flag instead",
+            // The compiler flag is already a target modifier so we don't need to track this again.
+            // Cannot be implicitly toggled via implications or CPU models.
+            target_modifier: false,
             hard_error: false,
         },
         &[],
     ),
     (
         "retpoline-indirect-branches",
-        // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline` compiler flag instead",
+            // The compiler flag is already a target modifier so we don't need to track this again.
+            // Cannot be implicitly toggled via implications or CPU models.
+            target_modifier: false,
             hard_error: false,
         },
         &[],
     ),
     (
         "retpoline-indirect-calls",
-        // Not implied by any CPU model or other feature; the compiler flag is a target modifier.
         Stability::InternalOnly {
             reason: "use `-Zretpoline` compiler flag instead",
+            // The compiler flag is already a target modifier so we don't need to track this again.
+            // Cannot be implicitly toggled via implications or CPU models.
+            target_modifier: false,
             hard_error: false,
         },
         &[],
@@ -539,8 +561,11 @@ static X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("sm4", Stable, &["avx2"]),
     (
         "soft-float",
-        // Pinned down by [`Target::abi_required_features`].
-        Stability::InternalOnly { reason: "use a soft-float target instead", hard_error: false },
+        Stability::InternalOnly {
+            reason: "use a soft-float target instead",
+            target_modifier: true,
+            hard_error: false,
+        },
         &[],
     ),
     ("sse", Stable, &[]),
@@ -604,8 +629,11 @@ static POWERPC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("altivec", Unstable(sym::powerpc_target_feature), &[]),
     (
         "hard-float",
-        // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly {
+            reason: "unsupported ABI-configuration feature",
+            target_modifier: true,
+            hard_error: false,
+        },
         &[],
     ),
     ("msync", Unstable(sym::powerpc_target_feature), &[]),
@@ -619,8 +647,11 @@ static POWERPC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("quadword-atomics", Unstable(sym::powerpc_target_feature), &[]),
     (
         "spe",
-        // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly {
+            reason: "unsupported ABI-configuration feature",
+            target_modifier: true,
+            hard_error: false,
+        },
         &[],
     ),
     ("vsx", Unstable(sym::powerpc_target_feature), &["altivec"]),
@@ -637,27 +668,79 @@ const MIPS_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-end
 ];
 
+// Unsupported NVPTX features must remain listed here as `InternalOnly`
+// until `-Ctarget-feature` can no longer enable unlisted backend-defined
+// target features, even on nightly.
+const NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY: Stability = Stability::InternalOnly {
+    reason: "unsupported compute capability",
+    hard_error: true,
+    target_modifier: false,
+};
+
+const NVPTX_UNSUPPORTED_PTX_VERSION: Stability = Stability::InternalOnly {
+    reason: "unsupported PTX version",
+    hard_error: true,
+    target_modifier: false,
+};
+
 const NVPTX_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
+    ("sm_20", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_21", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_30", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_32", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_35", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_37", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_50", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_52", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_53", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_60", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_61", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
+    ("sm_62", NVPTX_UNSUPPORTED_COMPUTE_CAPABILITY, &[]),
     ("sm_70", Unstable(sym::nvptx_target_feature), &[]),
     ("sm_72", Unstable(sym::nvptx_target_feature), &["sm_70"]),
     ("sm_75", Unstable(sym::nvptx_target_feature), &["sm_72"]),
     ("sm_80", Unstable(sym::nvptx_target_feature), &["sm_75"]),
     ("sm_86", Unstable(sym::nvptx_target_feature), &["sm_80"]),
     ("sm_87", Unstable(sym::nvptx_target_feature), &["sm_86"]),
-    ("sm_89", Unstable(sym::nvptx_target_feature), &["sm_87"]),
+    ("sm_88", Unstable(sym::nvptx_target_feature), &["sm_87"]),
+    ("sm_89", Unstable(sym::nvptx_target_feature), &["sm_88"]),
     ("sm_90", Unstable(sym::nvptx_target_feature), &["sm_89"]),
     ("sm_90a", Unstable(sym::nvptx_target_feature), &["sm_90"]),
     // tidy-alphabetical-end
     // tidy-alphabetical-start
     ("sm_100", Unstable(sym::nvptx_target_feature), &["sm_90"]),
-    ("sm_100a", Unstable(sym::nvptx_target_feature), &["sm_100"]),
+    ("sm_100a", Unstable(sym::nvptx_target_feature), &["sm_100f"]),
+    ("sm_100f", Unstable(sym::nvptx_target_feature), &["sm_100"]),
     ("sm_101", Unstable(sym::nvptx_target_feature), &["sm_100"]),
-    ("sm_101a", Unstable(sym::nvptx_target_feature), &["sm_101"]),
-    ("sm_120", Unstable(sym::nvptx_target_feature), &["sm_101"]),
-    ("sm_120a", Unstable(sym::nvptx_target_feature), &["sm_120"]),
+    ("sm_101a", Unstable(sym::nvptx_target_feature), &["sm_101f"]),
+    ("sm_101f", Unstable(sym::nvptx_target_feature), &["sm_101"]),
+    ("sm_103", Unstable(sym::nvptx_target_feature), &["sm_100"]),
+    ("sm_103a", Unstable(sym::nvptx_target_feature), &["sm_103f"]),
+    ("sm_103f", Unstable(sym::nvptx_target_feature), &["sm_103", "sm_100f"]),
+    ("sm_110", Unstable(sym::nvptx_target_feature), &["sm_103"]),
+    ("sm_110a", Unstable(sym::nvptx_target_feature), &["sm_110f"]),
+    ("sm_110f", Unstable(sym::nvptx_target_feature), &["sm_110"]),
+    ("sm_120", Unstable(sym::nvptx_target_feature), &["sm_110"]),
+    ("sm_120a", Unstable(sym::nvptx_target_feature), &["sm_120f"]),
+    ("sm_120f", Unstable(sym::nvptx_target_feature), &["sm_120"]),
+    ("sm_121", Unstable(sym::nvptx_target_feature), &["sm_120"]),
+    ("sm_121a", Unstable(sym::nvptx_target_feature), &["sm_121f"]),
+    ("sm_121f", Unstable(sym::nvptx_target_feature), &["sm_121", "sm_120f"]),
     // tidy-alphabetical-end
     // tidy-alphabetical-start
+    ("ptx32", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx40", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx41", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx42", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx43", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx50", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx60", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx61", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx62", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx63", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx64", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
+    ("ptx65", NVPTX_UNSUPPORTED_PTX_VERSION, &[]),
     ("ptx70", Unstable(sym::nvptx_target_feature), &[]),
     ("ptx71", Unstable(sym::nvptx_target_feature), &["ptx70"]),
     ("ptx72", Unstable(sym::nvptx_target_feature), &["ptx71"]),
@@ -675,6 +758,11 @@ const NVPTX_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("ptx85", Unstable(sym::nvptx_target_feature), &["ptx84"]),
     ("ptx86", Unstable(sym::nvptx_target_feature), &["ptx85"]),
     ("ptx87", Unstable(sym::nvptx_target_feature), &["ptx86"]),
+    ("ptx88", Unstable(sym::nvptx_target_feature), &["ptx87"]),
+    ("ptx90", Unstable(sym::nvptx_target_feature), &["ptx88"]),
+    ("ptx91", Unstable(sym::nvptx_target_feature), &["ptx90"]),
+    ("ptx92", Unstable(sym::nvptx_target_feature), &["ptx91"]),
+    ("ptx93", Unstable(sym::nvptx_target_feature), &["ptx92"]),
     // tidy-alphabetical-end
 ];
 
@@ -688,9 +776,9 @@ static RISCV_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("f", Stable, &["zicsr"]),
     (
         "forced-atomics",
-        // Not implied by any CPU model or other feature.
         Stability::InternalOnly {
             reason: "unsound because it changes the ABI of atomic operations",
+            target_modifier: true,
             hard_error: false,
         },
         &[],
@@ -940,7 +1028,7 @@ static LOONGARCH_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
 const IBMZ_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     // tidy-alphabetical-start
     // For "backchain", https://github.com/rust-lang/rust/issues/142412 is a stabilization blocker
-    ("backchain", Unstable(sym::s390x_target_feature), &[]),
+    ("backchain", InternalOnly { reason: "use `-Cforce-frame-pointers` compiler flag instead", target_modifier: false, hard_error: true }, &[]),
     ("concurrent-functions", Unstable(sym::s390x_target_feature), &[]),
     ("deflate-conversion", Unstable(sym::s390x_target_feature), &[]),
     ("enhanced-sort", Unstable(sym::s390x_target_feature), &[]),
@@ -957,8 +1045,11 @@ const IBMZ_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("miscellaneous-extensions-3", Stable, &[]),
     ("miscellaneous-extensions-4", Stable, &[]),
     ("nnp-assist", Stable, &["vector"]),
-    // Pinned down by [`Target::abi_required_features`].
-    ("soft-float", InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false }, &[]),
+    (
+        "soft-float",
+        InternalOnly { reason: "unsupported ABI-configuration feature", target_modifier: true, hard_error: false },
+        &[],
+    ),
     ("transactional-execution", Unstable(sym::s390x_target_feature), &[]),
     ("vector", Stable, &[]),
     ("vector-enhancements-1", Stable, &["vector"]),
@@ -976,7 +1067,11 @@ const SPARC_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("leoncasa", Unstable(sym::sparc_target_feature), &[]),
     (
         "soft-float",
-        InternalOnly { reason: "unsupported ABI-configuration feature", hard_error: false },
+        InternalOnly {
+            reason: "unsupported ABI-configuration feature",
+            target_modifier: true,
+            hard_error: false,
+        },
         &[],
     ),
     ("v8plus", Unstable(sym::sparc_target_feature), &[]),
@@ -1019,8 +1114,12 @@ static AVR_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("spmx", Unstable(sym::avr_target_feature), &[]),
     (
         "sram",
-        // Pinned down by [`Target::abi_required_features`].
-        InternalOnly { reason: "devices that have no SRAM are unsupported", hard_error: false },
+        InternalOnly {
+            reason: "devices that have no SRAM are unsupported",
+            // Always required by [`Target::abi_required_features`].
+            target_modifier: false,
+            hard_error: false,
+        },
         &[],
     ),
     ("tinyencoding", Unstable(sym::avr_target_feature), &[]),
@@ -1035,9 +1134,10 @@ const XTENSA_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("interrupt", Unstable(sym::xtensa_target_feature), &["exception"]),
     (
         "windowed",
-        // Pinned down by [`Target::abi_required_features`].
         InternalOnly {
             reason: "windowed changes the Xtensa calling convention",
+            // Always required by [`Target::abi_required_features`].
+            target_modifier: false,
             hard_error: false,
         },
         &["exception"],
@@ -1181,7 +1281,11 @@ pub struct FeatureConstraints {
 }
 
 impl Target {
-    pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, ImpliedFeatures)] {
+    /// Returns which Rust target features *exist* on this target, independent of whether they are
+    /// enabled.
+    pub fn existing_rust_target_features(
+        &self,
+    ) -> &'static [(&'static str, Stability, ImpliedFeatures)] {
         match &self.arch {
             Arch::Arm => ARM_FEATURES,
             Arch::AArch64 | Arch::Arm64EC => AARCH64_FEATURES,
@@ -1205,10 +1309,10 @@ impl Target {
     }
 
     /// Computes a map mapping each Rust target feature to the features it implies.
-    pub fn rust_target_features_map(
+    pub fn existing_rust_target_features_map(
         &self,
     ) -> FxHashMap<&'static str, (Stability, ImpliedFeatures)> {
-        self.rust_target_features()
+        self.existing_rust_target_features()
             .iter()
             .map(|&(f, s, i)| (f, (s, i)))
             .collect::<FxHashMap<_, _>>()
@@ -1481,7 +1585,15 @@ impl Target {
                 // There's no SPE for PowerPC64, and we currently don't support any soft-float
                 // targets. (If we ever add one, we need to match on `RustcAbi::Softfloat` similar
                 // to other targets above.)
-                FeatureConstraints { required: &["hard-float"], incompatible: &["spe"] }
+                match self.llvm_abiname {
+                    // The ELFv2 ABI requires vector registers for passing f128 and any future
+                    // 16-byte aligned types.
+                    LlvmAbi::ElfV2 => FeatureConstraints {
+                        required: &["hard-float", "altivec"],
+                        incompatible: &["spe"],
+                    },
+                    _ => FeatureConstraints { required: &["hard-float"], incompatible: &["spe"] },
+                }
             }
             Arch::Sparc => {
                 // We currently don't have a soft-float target for SPARC.
@@ -1527,6 +1639,52 @@ impl Target {
                 FeatureConstraints { required: &["windowed", "exception"], incompatible: &[] }
             }
             _ => NOTHING,
+        }
+    }
+
+    /// Returns additional target features to enable by default for the given CPU.
+    ///
+    /// These features supplement the defaults provided by the codegen backend to satisfy
+    /// Rust-specific target requirements. They are applied before target specification
+    /// features and command-line options, which may override them.
+    pub fn additional_features_for_cpu(&self, cpu: &str) -> &'static [&'static str] {
+        match self.arch {
+            // Starting with LLVM 22, the NVPTX backend still infers the minimum
+            // required PTX version from the selected CPU when none is selected
+            // explicitly, but no longer reflects that in the enabled subtarget
+            // features. If a PTX version below the required minimum is selected
+            // explicitly, LLVM errors.
+            // To keep cfg evaluation consistent and avoid LLVM errors, always
+            // select an explicit PTX version: whichever is higher between
+            //  - Rust's minimum required PTX version, and
+            //  - the CPU's minimum required PTX version.
+            Arch::Nvptx64 => match cpu {
+                "sm_86" => &["ptx71"],
+                "sm_87" => &["ptx74"],
+                "sm_88" => &["ptx90"],
+                "sm_90" => &["ptx78"],
+                "sm_90a" => &["ptx80"],
+                "sm_100" => &["ptx86"],
+                "sm_100f" => &["ptx88"],
+                "sm_100a" => &["ptx86"],
+                "sm_101" => &["ptx86"],
+                "sm_101f" => &["ptx88"],
+                "sm_101a" => &["ptx86"],
+                "sm_103" => &["ptx88"],
+                "sm_103f" => &["ptx88"],
+                "sm_103a" => &["ptx88"],
+                "sm_110" => &["ptx90"],
+                "sm_110f" => &["ptx90"],
+                "sm_110a" => &["ptx90"],
+                "sm_120" => &["ptx87"],
+                "sm_120f" => &["ptx88"],
+                "sm_120a" => &["ptx87"],
+                "sm_121" => &["ptx88"],
+                "sm_121f" => &["ptx88"],
+                "sm_121a" => &["ptx88"],
+                _ => &["ptx70"],
+            },
+            _ => &[],
         }
     }
 }

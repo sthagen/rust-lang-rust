@@ -1,6 +1,6 @@
-use rustc_ast::{BinOpKind, BorrowKind, Expr, ExprKind, Mutability, Safety};
+use rustc_ast::{BinOpKind, BorrowKind, Expr, ExprKind, Mutability};
 use rustc_expand::base::ExtCtxt;
-use rustc_span::{Ident, Span, kw, sym};
+use rustc_span::{Span, kw, sym};
 use thin_vec::thin_vec;
 
 use crate::deriving::generic::*;
@@ -8,7 +8,7 @@ use crate::deriving::{call_discriminant_value, path_std};
 
 /// Expands a `#[derive(PartialEq)]` attribute into an implementation for the
 /// target item.
-pub(crate) fn expand_deriving_partial_eq(
+pub(crate) fn expand_derive_partial_eq(
     cx: &ExtCtxt<'_>,
     span: Span,
     item: &ast::Item,
@@ -29,8 +29,7 @@ pub(crate) fn expand_deriving_partial_eq(
         supports_unions: true,
         methods: SmallVec::new(),
         is_const: false,
-        safety: Safety::Default,
-        document: true,
+        ..
     };
     structural_trait_def.expand(cx, item, push);
 
@@ -39,26 +38,25 @@ pub(crate) fn expand_deriving_partial_eq(
     let methods = smallvec![MethodDef {
         name: sym::eq,
         generics: cx.empty_generics(span),
-        explicit_self: true,
-        nonself_args: smallvec![(cx.ty_self_ref(span), sym::other)],
-        has_other_selflike_arg: true,
-        ret_ty: cx.ty_path(cx.path_ident(span, Ident::new(sym::bool, span))),
-        attributes: thin_vec![cx.attr_word(sym::inline, span)],
-        fieldless_variants_strategy: FieldlessVariantsStrategy::Unify,
-        combine_substructure: combine_substructure(get_substructure_equality_expr),
+        args: thin_vec![cx.param_self_ref(span), cx.param(span, sym::other, cx.ty_self_ref(span))],
+        ret_ty: cx.ty_name(span, sym::bool),
+        attributes: thin_vec![cx.generated_attr(span, ast::GeneratedAttr::Inline)],
+        body: MethodBody::SubstructureFunc {
+            body_func: Box::new(partial_eq_body),
+            strategy: FieldlessVariantsStrategy::Unify,
+            has_other_selflike_arg: true,
+        },
     }];
 
     let trait_def = TraitDef {
         span,
         path: path_std!(cx, span, cmp::PartialEq),
-        skip_path_as_bound: false,
         needs_copy_as_bound_if_packed: true,
         additional_bounds: SmallVec::new(),
         supports_unions: false,
         methods,
         is_const,
-        safety: Safety::Default,
-        document: true,
+        ..
     };
     trait_def.expand(cx, item, push)
 }
@@ -109,19 +107,10 @@ pub(crate) fn expand_deriving_partial_eq(
 /// ```
 ///
 /// For enums, the discriminant is compared first, then the rest of the fields.
-///
-/// # Panics
-///
-/// If called on static or all-fieldless enums/structs, which should not occur
-/// during derive expansion.
-fn get_substructure_equality_expr(
-    cx: &ExtCtxt<'_>,
-    span: Span,
-    substructure: Substructure<'_>,
-) -> BlockOrExpr {
-    BlockOrExpr::new_expr(match substructure.fields {
+fn partial_eq_body(cx: &ExtCtxt<'_>, span: Span, substructure: Substructure<'_>) -> BlockOrExpr {
+    BlockOrExpr::new_expr(match substructure {
         EnumMatching(.., fields) | Struct(.., fields) => {
-            let combine = move |acc, field: &FieldInfo| {
+            let combine = move |acc, field: &FieldInfo<'_>| {
                 let rhs = field
                     .other_selflike_expr
                     .as_ref()
@@ -142,12 +131,13 @@ fn get_substructure_equality_expr(
                 }
             };
 
+            let maybe_scalar = |field: &FieldInfo<'_>| field.def.ty.peel_refs().kind.maybe_scalar();
             // First compare scalar fields, then compound fields, combining all
             // with logical AND.
             fields
                 .iter()
-                .filter(|field| field.maybe_scalar)
-                .chain(fields.iter().filter(|field| !field.maybe_scalar))
+                .filter(|field| maybe_scalar(field))
+                .chain(fields.iter().filter(|field| !maybe_scalar(field)))
                 .fold(None, combine)
                 // If there are no fields, treat as always equal.
                 .unwrap_or_else(|| cx.expr_bool(span, true))
@@ -163,7 +153,6 @@ fn get_substructure_equality_expr(
             // fields.
             cx.expr_binary(span, BinOpKind::And, lhs, match_expr)
         }
-        _ => cx.dcx().span_bug(span, "unexpected substructure in `derive(PartialEq)`"),
     })
 }
 

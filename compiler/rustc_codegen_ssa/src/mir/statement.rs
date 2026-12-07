@@ -38,7 +38,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             if needs_retag {
                                 operand = self.codegen_retag_operand(bx, operand, false);
                             }
-                            self.overwrite_local(index, LocalRef::Operand(operand));
+                            self.define_local(index, operand);
                             self.debug_introduce_local(bx, index);
                         }
                         LocalRef::Operand(op) => {
@@ -108,7 +108,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let elem_size = pointee_layout.layout.size().bytes();
                 let bytes = bx.unchecked_sumul(count, bx.const_usize(elem_size));
 
-                let align = pointee_layout.layout.align.abi;
+                let align = pointee_layout.layout.align;
                 let dst = dst_val.immediate();
                 let src = src_val.immediate();
 

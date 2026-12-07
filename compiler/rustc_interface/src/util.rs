@@ -1,6 +1,6 @@
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
-use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -11,21 +11,22 @@ use rustc_ast as ast;
 use rustc_attr_parsing::ShouldEmit;
 use rustc_codegen_ssa::back::archive::{ArArchiveBuilderBuilder, ArchiveBuilderBuilder};
 use rustc_codegen_ssa::back::link::link_binary;
-use rustc_codegen_ssa::target_features::internal_target_features;
+use rustc_codegen_ssa::target_features::rust_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_data_structures::base_n::{CASE_INSENSITIVE, ToBaseN};
 use rustc_data_structures::jobserver::Proxy;
 use rustc_data_structures::sync;
 use rustc_metadata::{DylibError, EncodedMetadata, load_symbol_from_dylib};
-use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::{CurrentGcx, TyCtxt};
 use rustc_query_impl::{CollectActiveJobsKind, collect_active_query_jobs};
 pub use rustc_session::config::DEFAULT_STACK_SIZE;
 use rustc_session::config::{
-    Cfg, Jobs, OutFileName, OutputFilenames, OutputTypes, Sysroot, host_tuple,
+    Cfg, Jobs, OptionsTargetModifiers, OutFileName, OutputFilenames, Sysroot, host_tuple,
 };
-use rustc_session::{EarlyDiagCtxt, EarlySession, IncrCompSession, Session, filesearch};
+use rustc_session::output::OutputTypes;
+use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session, filesearch};
 use rustc_span::edition::Edition;
 use rustc_span::source_map::SourceMapInputs;
 use rustc_span::{SessionGlobals, Symbol, sym};
@@ -39,8 +40,7 @@ use crate::passes::parse_crate_name;
 /// Function pointer type that constructs a new CodegenBackend.
 type MakeBackendFn = fn() -> Box<dyn CodegenBackend>;
 
-/// Adds `target_feature = "..."` cfgs for a variety of platform
-/// specific features (SSE, NEON etc.).
+/// Adds `cfg` values based on the current target configuration (in particular for target features).
 ///
 /// This is performed by checking whether a set of permitted features
 /// is available on the target machine, by querying the `TargetConfig` from the codegen backend.
@@ -54,18 +54,18 @@ pub(crate) fn add_configuration(
     // Add some of the target features to `cfg`.
     cfg.extend(
         target
-            .rust_target_features()
+            .existing_rust_target_features()
             .iter()
-            .filter_map(|(feature, gate, _)| {
-                if gate.in_cfg()
-                    && (is_nightly_build || gate.requires_nightly(/* in_cfg */ true).is_none())
+            .filter_map(|(feature, stab, _)| {
+                if stab.in_cfg()
+                    && (is_nightly_build || stab.requires_nightly(/* in_cfg */ true).is_none())
                 {
                     Some(Symbol::intern(feature))
                 } else {
                     None
                 }
             })
-            .filter(|feature| target_config.internal_target_features.contains(&feature))
+            .filter(|feature| target_config.rust_target_features.contains(&feature))
             .map(|feature| (sym::target_feature, Some(feature))),
     );
 
@@ -90,18 +90,42 @@ pub(crate) fn add_configuration(
     }
 }
 
+/// Populates the target modifier database based on the current target.
+pub(crate) fn add_target_modifiers(
+    tmod: &mut BTreeMap<OptionsTargetModifiers, String>,
+    target_config: &TargetConfig,
+    target: &Target,
+    cg_backend: &dyn CodegenBackend,
+) {
+    // Record relevant target features as target modifier.
+    // Join all target-modifier target features into a single comma-separated string,
+    // sorted by the order they appear in `existing_rust_target_features`.
+    let target_feature_modifier = target
+        .existing_rust_target_features()
+        .iter()
+        .filter(|(_, stab, _)| stab.is_target_modifier())
+        .map(|(feature, ..)| *feature)
+        .filter(|feature| target_config.rust_target_features.contains(&Symbol::intern(feature)))
+        .collect::<Vec<_>>()
+        .join(",");
+    tmod.insert(OptionsTargetModifiers::TargetFeatures, target_feature_modifier);
+
+    // Record the codegen backend name as target modifier.
+    tmod.insert(OptionsTargetModifiers::CodegenBackendName, cg_backend.name().to_string());
+}
+
 /// Ensures that all target features required by the ABI are present.
-/// Must be called after `internal_target_features` has been populated!
+/// Must be called after `rust_target_features` has been populated!
 pub(crate) fn check_abi_required_features(sess: &Session) {
     let abi_feature_constraints = sess.target.abi_required_features();
-    // We check this against `internal_target_features` as that is conveniently already
+    // We check this against `rust_target_features` as that is conveniently already
     // back-translated to rustc feature names, taking into account `-Ctarget-cpu` and `-Ctarget-feature`.
     // Just double-check that the features we care about are actually on our list.
     for feature in
         abi_feature_constraints.required.iter().chain(abi_feature_constraints.incompatible.iter())
     {
         assert!(
-            sess.target.rust_target_features().iter().any(|(name, ..)| feature == name),
+            sess.target.existing_rust_target_features().iter().any(|(name, ..)| feature == name),
             "target feature {feature} is required/incompatible for the current ABI but not a recognized feature for this target"
         );
     }
@@ -110,10 +134,10 @@ pub(crate) fn check_abi_required_features(sess: &Session) {
     // emit a (less friendly) hard error.
     // Also make it a hard error on x86, where we use SSE registers for the "Rust" ABI. The
     // post-mono ABI check only systematically checks "C" calls, so we better reject this here.
-    let hard_error = matches!(sess.target.arch, Arch::Arm | Arch::X86);
+    let hard_error = matches!(sess.target.arch, Arch::AArch64 | Arch::Arm | Arch::X86);
 
     for feature in abi_feature_constraints.required {
-        if !sess.internal_target_features.contains(&Symbol::intern(feature)) {
+        if !sess.rust_target_features.contains(&Symbol::intern(feature)) {
             let diag = diagnostics::AbiRequiredTargetFeature {
                 feature,
                 enabled: "enabled",
@@ -127,7 +151,7 @@ pub(crate) fn check_abi_required_features(sess: &Session) {
         }
     }
     for feature in abi_feature_constraints.incompatible {
-        if sess.internal_target_features.contains(&Symbol::intern(feature)) {
+        if sess.rust_target_features.contains(&Symbol::intern(feature)) {
             let diag = diagnostics::AbiRequiredTargetFeature {
                 feature,
                 enabled: "disabled",
@@ -227,7 +251,7 @@ pub(crate) fn run_in_thread_pool_with_globals<F: FnOnce(CurrentGcx) -> R + Send,
 
     let thread_stack_size = init_stack_size(thread_builder_diag);
 
-    let jobs_frontend = jobs.frontend.or(NonZero::new(1)).unwrap();
+    let jobs_frontend = jobs.frontend.limit();
     let registry = sync::Registry::new(jobs_frontend);
 
     let Some(proof) = sync::check_dyn_thread_safe() else {
@@ -250,6 +274,14 @@ pub(crate) fn run_in_thread_pool_with_globals<F: FnOnce(CurrentGcx) -> R + Send,
     let current_gcx2 = current_gcx.clone();
 
     let proxy = Proxy::new();
+
+    // Explicitly drop and join helper thread before rustc exits,
+    // so all job server tokens are returned.
+    let _drop_helper_thread = defer({
+        let proxy = Arc::clone(&proxy);
+        move || proxy.drop_helper_thread()
+    });
+
     let proxy_ = Arc::clone(&proxy);
 
     let builder = rustc_thread_pool::ThreadPoolBuilder::new()
@@ -404,9 +436,11 @@ impl CodegenBackend for DummyCodegenBackend {
         "dummy"
     }
 
-    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
+        let init = CodegenBackendInit::default();
+
         let abi_required_features = sess.target.abi_required_features();
-        let internal_target_features = internal_target_features::<0>(
+        let rust_target_features = rust_target_features::<0>(
             sess,
             |_feature| Default::default(),
             |feature| {
@@ -418,14 +452,16 @@ impl CodegenBackend for DummyCodegenBackend {
             },
         );
 
-        TargetConfig {
-            internal_target_features,
+        let config = TargetConfig {
+            rust_target_features,
             has_reliable_f16: true,
             has_reliable_f16_math: true,
             has_reliable_f16b: true,
             has_reliable_f128: true,
             has_reliable_f128_math: true,
-        }
+        };
+
+        (init, config)
     }
 
     fn supported_crate_types(&self, _sess: &Session) -> Vec<CrateType> {
@@ -446,13 +482,21 @@ impl CodegenBackend for DummyCodegenBackend {
 
     fn join_codegen(
         &self,
-        ongoing_codegen: Box<dyn Any>,
+        _ongoing_codegen: Box<dyn Any>,
         _sess: &Session,
-        _incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
+        _incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
+        unreachable!("Linker::link should skip join_codegen for CompiledModules")
+    }
+
+    fn perform_lto(
+        &self,
+        _pending_lto: Box<dyn Any>,
+        _sess: &Session,
+        _incr_comp_session: Option<&mut IncrCompSession>,
         _crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
-        (*ongoing_codegen.downcast().unwrap(), WorkProductMap::default())
+    ) -> CompiledModules {
+        unreachable!("Linker::link should skip perform_lto for CompiledModules")
     }
 
     fn link(
@@ -646,10 +690,9 @@ pub fn build_output_filenames(attrs: &[ast::Attribute], sess: &Session) -> Outpu
         sess.dcx().emit_fatal(diagnostics::MultipleOutputTypesToStdout);
     }
 
-    let crate_name =
-        sess.opts.crate_name.clone().or_else(|| {
-            parse_crate_name(sess, attrs, ShouldEmit::Nothing).map(|i| i.0.to_string())
-        });
+    let crate_name = sess.opts.crate_name.clone().or_else(|| {
+        parse_crate_name(sess, attrs, ShouldEmit::Nothing { no_bug: None }).map(|i| i.0.to_string())
+    });
 
     let invocation_temp = sess
         .opts

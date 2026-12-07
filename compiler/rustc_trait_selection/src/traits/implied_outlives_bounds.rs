@@ -11,6 +11,7 @@ use rustc_span::def_id::CRATE_DEF_ID;
 use rustc_span::{DUMMY_SP, Span, sym};
 use smallvec::{SmallVec, smallvec};
 
+use crate::infer::InferCtxt;
 use crate::traits::query::NoSolution;
 use crate::traits::query::type_op::QueryTypeOp;
 use crate::traits::{ObligationCtxt, wf};
@@ -20,7 +21,7 @@ impl<'tcx> QueryTypeOp<'tcx> for ImpliedOutlivesBounds<'tcx> {
     type QueryResponse = Vec<OutlivesBound<'tcx>>;
 
     fn try_fast_path(
-        _tcx: TyCtxt<'tcx>,
+        _infcx: &InferCtxt<'tcx>,
         key: &ParamEnvAnd<'tcx, Self>,
     ) -> Option<Self::QueryResponse> {
         // Don't go into the query for things that can't possibly have lifetimes.
@@ -93,7 +94,7 @@ pub fn compute_implied_outlives_bounds_inner<'tcx>(
                 | ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(..))
                 | ty::PredicateKind::ConstEquate(..)
                 | ty::PredicateKind::Ambiguous
-                | ty::PredicateKind::NormalizesTo(..)
+                | ty::PredicateKind::SelectAssocCandidate(..)
                 | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_)) => {}
 
                 // We need to search through *all* WellFormed predicates
@@ -115,6 +116,7 @@ pub fn compute_implied_outlives_bounds_inner<'tcx>(
                     push_outlives_components(tcx, ty_a, &mut components);
                     outlives_bounds.extend(implied_bounds_from_components(tcx, r_b, components))
                 }
+                ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(..)) => unreachable!(),
             }
         }
     }
@@ -130,14 +132,14 @@ pub fn compute_implied_outlives_bounds_inner<'tcx>(
 pub fn consider_implied_bounds_hack_for_ty<'tcx>(
     ocx: &ObligationCtxt<'_, 'tcx>,
     ty: Ty<'tcx>,
-    region_constraints: impl FnOnce() -> Vec<TypeOutlivesConstraint<'tcx>>,
+    type_outlives_constraints: impl FnOnce() -> Vec<TypeOutlivesConstraint<'tcx>>,
 ) -> Vec<OutlivesBound<'tcx>> {
     let tcx = ocx.infcx.tcx;
     if !ocx.infcx.tcx.sess.opts.unstable_opts.no_implied_bounds_compat
         && ty.visit_with(&mut ContainsBevyParamSet { tcx }).is_break()
     {
         let mut outlives_bounds = vec![];
-        for TypeOutlivesConstraint { sup_type, sub_region, .. } in region_constraints() {
+        for TypeOutlivesConstraint { sup_type, sub_region, .. } in type_outlives_constraints() {
             let mut components = smallvec![];
             push_outlives_components(tcx, sup_type, &mut components);
             outlives_bounds.extend(implied_bounds_from_components(tcx, sub_region, components));
@@ -164,7 +166,7 @@ pub fn query_compute_implied_outlives_bounds<'tcx>(
     /* if cfg!(debug_assertions) {
         match ocx.infcx.typing_mode_raw() {
             TypingMode::Typeck { defining_opaque_types_and_generators: opaque_types }
-            | TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: opaque_types }
+            | TypingMode::PostTypeckThroughBorrowck { defining_opaque_types: opaque_types }
             | TypingMode::PostBorrowck { defined_opaque_types: opaque_types } => {
                 assert!(opaque_types.is_empty())
             }
@@ -193,7 +195,7 @@ pub fn query_compute_implied_outlives_bounds<'tcx>(
 
     if !disable_implied_bounds_hack {
         outlives_bounds.extend(consider_implied_bounds_hack_for_ty(ocx, ty, || {
-            ocx.infcx.clone_registered_region_obligations()
+            ocx.infcx.clone_registered_type_outlives_constraints()
         }));
     }
 

@@ -9,8 +9,9 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_ast::{AttrStyle, MetaItemLit, Safety};
-use rustc_attr_ir::target::Target;
-use rustc_attr_ir::{AttrPath, Attribute, AttributeKind};
+use rustc_attr_ir::target::{AstTarget, Target};
+use rustc_attr_ir::{AttrErrorGuaranteed, AttrPath, Attribute, AttributeKind, HashIgnoredAttrId};
+use rustc_data_structures::fx::FxHashSet;
 use rustc_data_structures::sync::{DynSend, DynSync};
 use rustc_errors::{Diag, DiagCtxtHandle, DiagLocation, Diagnostic, Level, MultiSpan};
 use rustc_feature::AttributeStability;
@@ -18,7 +19,7 @@ use rustc_lint_defs::builtin::UNUSED_ATTRIBUTES;
 use rustc_lint_defs::{Lint, LintId};
 use rustc_parse::parser::Recovery;
 use rustc_session::Session;
-use rustc_span::{ErrorGuaranteed, Ident, Span, Symbol};
+use rustc_span::{Ident, Span, Symbol};
 
 // Glob imports to avoid big, bitrotty import lists
 use crate::attributes::allow_unstable::*;
@@ -43,6 +44,7 @@ use crate::attributes::dummy::*;
 use crate::attributes::inline::*;
 use crate::attributes::instruction_set::*;
 use crate::attributes::link_attrs::*;
+use crate::attributes::lint::*;
 use crate::attributes::lint_helpers::*;
 use crate::attributes::loop_match::*;
 use crate::attributes::macro_attrs::*;
@@ -69,14 +71,15 @@ use crate::attributes::unroll::*;
 use crate::attributes::{AttributeParser as _, AttributeSafety, Combine, Single, WithoutArgs};
 use crate::diagnostics::{
     AttributeParseError, AttributeParseErrorReason, AttributeParseErrorSuggestions,
-    ParsedDescription, UnusedDuplicate,
+    ParsedDescription,
 };
 use crate::parser::{
     ArgParser, MetaItemListParser, MetaItemOrLitParser, MetaItemParser, NameValueParser,
     RefPathParser,
 };
 use crate::target_checking::AllowedTargets;
-use crate::{AttributeParser, AttributeTemplate, EmitAttribute};
+use crate::target_checking::Policy::{Allow, AllowSilent, Warn};
+use crate::{AttributeParser, AttributeTemplate, DuplicateAttribute, EmitAttribute};
 
 type GroupType = LazyLock<GroupTypeInner>;
 
@@ -152,6 +155,13 @@ macro_rules! attribute_parsers {
                             Entry::Occupied(_) => panic!("Attribute {path:?} has multiple accepters"),
                         }
                     }
+                    if cfg!(debug_assertions) && let AllowedTargets::AllowList( allowed_targets)= <$names>::ALLOWED_TARGETS {
+                        let mut targets = FxHashSet::<Target>::default();
+                            for target in allowed_targets{
+                                let (Allow(target) | AllowSilent(target) | Warn(target)) = *target;
+                                assert!(targets.insert(target), "duplicate target entry `{target}` of attribute `{path:?}`", path = <$names>::ATTRIBUTES[0].0)
+                        }
+                    }
                 }
             )*
 
@@ -166,6 +176,8 @@ attribute_parsers!(
         ConfusablesParser,
         ConstStabilityParser,
         DocParser,
+        InlineParser,
+        LintParser,
         MacroUseParser,
         NakedParser,
         OnConstParser,
@@ -211,7 +223,6 @@ attribute_parsers!(
         Single<DoNotRecommendParser>,
         Single<ExportNameParser>,
         Single<IgnoreParser>,
-        Single<InlineParser>,
         Single<InstructionSetParser>,
         Single<InstrumentFnParser>,
         Single<LangParser>,
@@ -219,6 +230,7 @@ attribute_parsers!(
         Single<LinkOrdinalParser>,
         Single<LinkSectionParser>,
         Single<LinkageParser>,
+        Single<LintCBufferLengthParser>,
         Single<MacroExportParser>,
         Single<MoveSizeLimitParser>,
         Single<MustNotSuspendParser>,
@@ -232,6 +244,7 @@ attribute_parsers!(
         Single<ReexportTestHarnessMainParser>,
         Single<RustcAbiParser>,
         Single<RustcAllocatorZeroedVariantParser>,
+        Single<RustcAssertVarianceParser>,
         Single<RustcAutodiffParser>,
         Single<RustcBuiltinMacroParser>,
         Single<RustcDeprecatedSafe2024Parser>,
@@ -240,8 +253,8 @@ attribute_parsers!(
         Single<RustcDummyParser>,
         Single<RustcDumpDefPathParser>,
         Single<RustcDumpSymbolNameParser>,
-        Single<RustcForceInlineParser>,
         Single<RustcIfThisChangedParser>,
+        Single<RustcIntrinsicParser>,
         Single<RustcLegacyConstGenericsParser>,
         Single<RustcLintOptDenyFieldAccessParser>,
         Single<RustcMacroTransparencyParser>,
@@ -249,6 +262,7 @@ attribute_parsers!(
         Single<RustcObjcClassParser>,
         Single<RustcObjcSelectorParser>,
         Single<RustcScalableVectorParser>,
+        Single<RustcShowSpans>,
         Single<RustcSimdMonomorphizeLaneLimitParser>,
         Single<RustcSkipDuringMethodDispatchParser>,
         Single<RustcTestMarkerParser>,
@@ -271,6 +285,12 @@ attribute_parsers!(
         Single<WithoutArgs<FfiConstParser>>,
         Single<WithoutArgs<FfiPureParser>>,
         Single<WithoutArgs<FundamentalParser>>,
+        Single<WithoutArgs<LintAsPtrParser>>,
+        Single<WithoutArgs<LintNeverReturnsNullPtrParser>>,
+        Single<WithoutArgs<LintNoImplicitAutorefsParser>>,
+        Single<WithoutArgs<LintPanicsWhenZeroParser>>,
+        Single<WithoutArgs<LintPassByValueParser>>,
+        Single<WithoutArgs<LintShouldNotBeCalledOnConstItemsParser>>,
         Single<WithoutArgs<LoopMatchParser>>,
         Single<WithoutArgs<MacroEscapeParser>>,
         Single<WithoutArgs<MarkerParser>>,
@@ -296,7 +316,6 @@ attribute_parsers!(
         Single<WithoutArgs<RustcAllocatorZeroedParser>>,
         Single<WithoutArgs<RustcAllowIncoherentImplParser>>,
         Single<WithoutArgs<RustcAllowLifetimeDependentSpecializationParser>>,
-        Single<WithoutArgs<RustcAsPtrParser>>,
         Single<WithoutArgs<RustcCanonicalSymbolParser>>,
         Single<WithoutArgs<RustcCaptureAnalysisParser>>,
         Single<WithoutArgs<RustcCoherenceIsCoreParser>>,
@@ -327,13 +346,10 @@ attribute_parsers!(
         Single<WithoutArgs<RustcInheritOverflowChecksParser>>,
         Single<WithoutArgs<RustcInsignificantDtorParser>>,
         Single<WithoutArgs<RustcIntrinsicConstStableIndirectParser>>,
-        Single<WithoutArgs<RustcIntrinsicParser>>,
         Single<WithoutArgs<RustcLintOptTyParser>>,
         Single<WithoutArgs<RustcLintQueryInstabilityParser>>,
         Single<WithoutArgs<RustcLintUntrackedQueryInformationParser>>,
         Single<WithoutArgs<RustcMainParser>>,
-        Single<WithoutArgs<RustcNeverReturnsNullPtrParser>>,
-        Single<WithoutArgs<RustcNoImplicitAutorefsParser>>,
         Single<WithoutArgs<RustcNoImplicitBoundsParser>>,
         Single<WithoutArgs<RustcNoMirInlineParser>>,
         Single<WithoutArgs<RustcNoWritableParser>>,
@@ -341,16 +357,13 @@ attribute_parsers!(
         Single<WithoutArgs<RustcNonnullOptimizationGuaranteedParser>>,
         Single<WithoutArgs<RustcNounwindParser>>,
         Single<WithoutArgs<RustcOffloadKernelParser>>,
-        Single<WithoutArgs<RustcPanicsWhenZeroParser>>,
         Single<WithoutArgs<RustcParenSugarParser>>,
-        Single<WithoutArgs<RustcPassByValueParser>>,
         Single<WithoutArgs<RustcPassIndirectlyInNonRusticAbisParser>>,
         Single<WithoutArgs<RustcPreserveUbChecksParser>>,
         Single<WithoutArgs<RustcProcMacroDeclsParser>>,
         Single<WithoutArgs<RustcPubTransparentParser>>,
         Single<WithoutArgs<RustcReallocatorParser>>,
         Single<WithoutArgs<RustcRegionsParser>>,
-        Single<WithoutArgs<RustcShouldNotBeCalledOnConstItemsParser>>,
         Single<WithoutArgs<RustcSpecializationTraitParser>>,
         Single<WithoutArgs<RustcStdInternalSymbolParser>>,
         Single<WithoutArgs<RustcStrictCoherenceParser>>,
@@ -358,6 +371,7 @@ attribute_parsers!(
         Single<WithoutArgs<SplatParser>>,
         Single<WithoutArgs<ThreadLocalParser>>,
         Single<WithoutArgs<TrackCallerParser>>,
+        Single<WithoutArgs<UncheckedTypeAliasParser>>,
         // tidy-alphabetical-end
     ];
 );
@@ -387,6 +401,11 @@ pub struct AcceptContext<'f, 'sess> {
     /// Whether it is an inner or outer attribute.
     pub(crate) attr_style: AttrStyle,
 
+    /// Used for lint attributes.
+    ///
+    /// These should not end up in query results, as they cannot be deserialized from disk.
+    pub(crate) attr_id: Option<HashIgnoredAttrId>,
+
     /// A description of the thing we are parsing using this attribute parser.
     /// We are not only using these parsers for attributes, but also for macros such as the `cfg!()` macro.
     pub(crate) parsed_description: ParsedDescription,
@@ -409,7 +428,7 @@ pub struct AcceptContext<'f, 'sess> {
 
 impl<'f, 'sess: 'f> SharedContext<'f, 'sess> {
     #[track_caller]
-    pub(crate) fn emit_err(&self, diag: impl for<'x> Diagnostic<'x>) -> ErrorGuaranteed {
+    pub(crate) fn emit_err(&self, diag: impl for<'x> Diagnostic<'x>) -> AttrErrorGuaranteed {
         self.cx.emit_err(diag)
     }
 
@@ -466,22 +485,16 @@ impl<'f, 'sess: 'f> SharedContext<'f, 'sess> {
         (self.emit_lint)(LintId::of(lint), span.into(), kind);
     }
 
-    pub(crate) fn warn_unused_duplicate(&mut self, used_span: Span, unused_span: Span) {
-        self.emit_lint(
-            UNUSED_ATTRIBUTES,
-            UnusedDuplicate { this: unused_span, other: used_span, warning: false },
-            unused_span,
-        )
-    }
-
-    pub(crate) fn warn_unused_duplicate_future_error(
+    pub(crate) fn warn_unused_duplicate(
         &mut self,
         used_span: Span,
         unused_span: Span,
+        name: Symbol,
+        future_error: bool,
     ) {
         self.emit_lint(
             UNUSED_ATTRIBUTES,
-            UnusedDuplicate { this: unused_span, other: used_span, warning: true },
+            DuplicateAttribute { this: unused_span, other: used_span, name, warning: future_error },
             unused_span,
         )
     }
@@ -795,6 +808,8 @@ pub struct SharedContext<'p, 'sess> {
     /// The span of the syntactical component this attribute was applied to
     pub(crate) target_span: Span,
     pub(crate) target: Target,
+    /// The AST item these attributes were applied to.
+    pub(crate) ast_target: AstTarget<'p>,
 
     pub(crate) emit_lint: &'p mut dyn FnMut(LintId, MultiSpan, EmitAttribute),
 
@@ -854,10 +869,6 @@ pub(crate) struct FinalizeCheckContext<'p, 'sess> {
     ///
     /// Unlike [`all_attrs`](Self::all_attrs), this contains the fully parsed attributes.
     pub(crate) parsed_attrs: &'p [Attribute],
-
-    /// The AST item these attributes were applied to, when the target is an item.
-    /// Used by `finalize_check` to inspect item structure that is not encoded in [`Target`].
-    pub(crate) target_item: Option<&'p rustc_ast::ast::Item>,
 }
 
 impl<'p, 'sess: 'p> Deref for FinalizeCheckContext<'p, 'sess> {
@@ -889,6 +900,18 @@ impl<'p, 'sess: 'p> DerefMut for SharedContext<'p, 'sess> {
 }
 
 #[derive(Copy, Clone, Debug)]
+pub struct NoEmitBug(());
+
+impl NoEmitBug {
+    /// This should only be called if you're parsing attributes pre-expansion, and
+    /// this attribute may or may not exist after expansion.
+    #[deprecated = "may only be called when parsing attributes pre-expansion"]
+    pub fn new() -> Self {
+        Self(())
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
 pub enum ShouldEmit {
     /// The operations will emit errors, and lints, and errors are fatal.
     ///
@@ -909,18 +932,30 @@ pub enum ShouldEmit {
     ///
     /// The parser can still call `delay_bug`, so you *must* ensure that this operation will also be
     /// called with `ShouldEmit::ErrorsAndLints`.
-    Nothing,
+    ///
+    /// If `no_bug` is set, the parser will not emit bugs, use this only when parsing attributes that are configured out,
+    /// as they won't reach the HIR and invalid attributes should not be errored on.
+    Nothing { no_bug: Option<NoEmitBug> },
 }
 
 impl ShouldEmit {
     #[track_caller]
-    pub(crate) fn emit_err(self, diag: Diag<'_>) -> ErrorGuaranteed {
+    pub(crate) fn emit_err(self, diag: Diag<'_>) -> AttrErrorGuaranteed {
         match self {
             ShouldEmit::EarlyFatal { .. } if diag.level() == Level::DelayedBug => diag.emit_err(),
             ShouldEmit::EarlyFatal { .. } => diag.upgrade_to_fatal().emit_fatal(),
             ShouldEmit::ErrorsAndLints { .. } => diag.emit_err(),
-            ShouldEmit::Nothing => diag.delay_as_bug(),
+            ShouldEmit::Nothing { no_bug: None } => diag.delay_as_bug(),
+            ShouldEmit::Nothing { no_bug: Some(NoEmitBug(())) } => {
+                diag.cancel();
+                #[expect(
+                    deprecated,
+                    reason = "this function is specifically allowed to be used only here"
+                )]
+                return AttrErrorGuaranteed::unchecked_attr_error_guaranteed();
+            }
         }
+        .into()
     }
 }
 
@@ -938,7 +973,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         mut span: Span,
         reason: AttributeParseErrorReason<'_>,
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         let suggestions = if self.custom_suggestions.is_empty() {
             AttributeParseErrorSuggestions::CreatedByTemplate(self.suggestions())
         } else {
@@ -978,7 +1013,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         span: Span,
         lower_bound: isize,
         upper_bound: isize,
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedIntegerLiteralInRange { lower_bound, upper_bound },
@@ -988,7 +1023,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
     /// The provided span is used as a fallback in case `args` does not contain any. It should be
     /// the span of the node that contains `args`.
     #[track_caller]
-    pub(crate) fn expected_list(&mut self, span: Span, args: &ArgParser) -> ErrorGuaranteed {
+    pub(crate) fn expected_list(&mut self, span: Span, args: &ArgParser) -> AttrErrorGuaranteed {
         let span = match args {
             ArgParser::NoArgs => span,
             ArgParser::List(list) => list.span,
@@ -1002,7 +1037,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         args: usize,
         span: Span,
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedListWithNumArgsOrMore { args },
@@ -1010,54 +1045,54 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
     }
 
     #[track_caller]
-    pub(crate) fn expected_list_or_no_args(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_list_or_no_args(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedListOrNoArgs)
     }
 
     #[track_caller]
-    pub(crate) fn expected_nv_or_no_args(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_nv_or_no_args(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedNameValueOrNoArgs)
     }
 
     #[track_caller]
-    pub(crate) fn expected_non_empty_string_literal(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_non_empty_string_literal(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedNonEmptyStringLiteral)
     }
 
     #[track_caller]
-    pub(crate) fn expected_no_args(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_no_args(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedNoArgs)
     }
 
     /// Emit an error that a `name` was expected here
     #[track_caller]
-    pub(crate) fn expected_identifier(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_identifier(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedIdentifier)
     }
 
     /// Emit an error that a `name = value` pair was expected at this span. The symbol can be given for
     /// a nicer error message talking about the specific name that was found lacking a value.
     #[track_caller]
-    fn expected_name_value(&mut self, span: Span, name: Option<Symbol>) -> ErrorGuaranteed {
+    fn expected_name_value(&mut self, span: Span, name: Option<Symbol>) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedNameValue(name))
     }
 
     /// Emit an error that a `name = value` argument is missing in a list of name-value pairs.
     #[track_caller]
-    pub(crate) fn missing_name_value(&mut self, span: Span, name: Symbol) -> ErrorGuaranteed {
+    pub(crate) fn missing_name_value(&mut self, span: Span, name: Symbol) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::MissingNameValue(name))
     }
 
     /// Emit an error that a `name = value` pair was found where that name was already seen.
     #[track_caller]
-    pub(crate) fn duplicate_key(&mut self, span: Span, key: Symbol) -> ErrorGuaranteed {
+    pub(crate) fn duplicate_key(&mut self, span: Span, key: Symbol) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::DuplicateKey(key))
     }
 
     /// An error that should be emitted when a [`MetaItemOrLitParser`]
     /// was expected *not* to be a literal, but instead a meta item.
     #[track_caller]
-    pub(crate) fn expected_not_literal(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_not_literal(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedNotLiteral)
     }
 
@@ -1070,7 +1105,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         span: Span,
         provided_arguments: usize,
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         let reason = if provided_arguments == 0 {
             AttributeParseErrorReason::ExpectedArgument
         } else {
@@ -1081,7 +1116,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
     }
 
     #[track_caller]
-    pub(crate) fn expected_at_least_one_argument(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_at_least_one_argument(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedAtLeastOneArgument)
     }
 
@@ -1091,7 +1126,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         span: Span,
         possibilities: &[Symbol],
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedSpecificArgument {
@@ -1109,7 +1144,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         span: Span,
         possibilities: &[Symbol],
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedSpecificArgument {
@@ -1126,7 +1161,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         span: Span,
         possibilities: &[Symbol],
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedSpecificArgument {
@@ -1179,7 +1214,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         &mut self,
         span: Span,
         actual_literal: Option<&MetaItemLit>,
-    ) -> ErrorGuaranteed {
+    ) -> AttrErrorGuaranteed {
         self.emit_parse_error(
             span,
             AttributeParseErrorReason::ExpectedStringLiteral {
@@ -1195,7 +1230,7 @@ impl<'a, 'f, 'sess: 'f> AttributeDiagnosticContext<'a, 'f, 'sess> {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedFilenameLiteral);
     }
 
-    pub(crate) fn expected_integer_literal(&mut self, span: Span) -> ErrorGuaranteed {
+    pub(crate) fn expected_integer_literal(&mut self, span: Span) -> AttrErrorGuaranteed {
         self.emit_parse_error(span, AttributeParseErrorReason::ExpectedIntegerLiteral)
     }
 }

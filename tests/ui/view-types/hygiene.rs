@@ -1,7 +1,14 @@
-//@ run-pass
+//@ revisions: old next
+//@ ignore-compare-mode-next-solver (explicit revisions)
+//@[old] run-pass
+//@[next] compile-flags: -Znext-solver
+//@[next] known-bug: trait-system-refactor-initiative#314
+//@[next] failure-status: 101
+//@[next] dont-check-compiler-stderr
+//@[next] build-fail
 //@ aux-build: hygiene.rs
 
-#![feature(view_types, view_type_macro, decl_macro)]
+#![feature(view_types, decl_macro)]
 #![allow(unused)]
 
 extern crate hygiene;
@@ -26,7 +33,7 @@ struct Bar {
 }
 
 impl Bar {
-    fn f(self: hygiene::view_bar!()) {}
+    fn f(self: &hygiene::view_bar!()) {}
 }
 
 fn main() {}

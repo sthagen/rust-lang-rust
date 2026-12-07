@@ -6,6 +6,7 @@ use ast::Label;
 use rustc_ast::token::{self, Delimiter, InvisibleOrigin, MetaVarKind, TokenKind};
 use rustc_ast::tokenstream::TokenTree;
 use rustc_ast::util::classify::{self, TrailingBrace};
+use rustc_ast::util::parser::AssocOp;
 use rustc_ast::visit::{Visitor, walk_expr};
 use rustc_ast::{
     self as ast, AttrStyle, AttrVec, Block, BlockCheckMode, DUMMY_NODE_ID, Expr, ExprKind,
@@ -126,11 +127,7 @@ impl<'a> Parser<'a> {
                 diagnostics::InvalidVariableDeclarationSub::UseLetNotVar,
                 force_collect,
             )?
-        } else if self.check_path()
-            && !self.token.is_qpath_start()
-            && !self.is_path_start_item()
-            && !self.is_builtin()
-        {
+        } else if self.check_path() && !self.token.is_qpath_start() && !self.is_path_start_item() {
             // We have avoided contextual keywords like `union`, items with `crate` visibility,
             // or `auto trait` items. We aim to parse an arbitrary path `a::b` but not something
             // that starts like a path (1 token), but it fact not a path.
@@ -159,7 +156,12 @@ impl<'a> Parser<'a> {
             attrs.clone(), // FIXME: unwanted clone of attrs
             false,
             true,
-            FnParseMode { req_name: |_, _| true, context: FnContext::Free, req_body: true },
+            FnParseMode {
+                req_name: |_, _| true,
+                context: FnContext::Free,
+                req_body: true,
+                allow_const_params: true,
+            },
             force_collect,
             AllowConstBlockItems::No,
         )? {
@@ -747,7 +749,7 @@ impl<'a> Parser<'a> {
         s: BlockCheckMode,
         recover: AttemptLocalParseRecovery,
     ) -> PResult<'a, Box<Block>> {
-        let mut stmts = ThinVec::new();
+        let mut stmts: ThinVec<Stmt> = ThinVec::new();
         let mut snapshot = None;
         while !self.eat(exp!(CloseBrace)) {
             if self.token == token::Eof {
@@ -759,8 +761,9 @@ impl<'a> Parser<'a> {
                 // encountered another parse error.
                 snapshot = Some(self.create_snapshot_for_diagnostic());
             }
+            let prev_token = self.token;
             let stmt = match self.parse_full_stmt(recover) {
-                Err(mut err) if recover.yes() => {
+                Err(mut err) if recover.yes(self) => {
                     if let Some(ref mut snapshot) = snapshot {
                         snapshot.recover_vcs_conflict_marker();
                     }
@@ -796,6 +799,18 @@ impl<'a> Parser<'a> {
                     }
 
                     let guar = err.emit_err();
+
+                    if let Some(_) = AssocOp::from_token(&prev_token)
+                        && let [.., prev] = &stmts[..]
+                        && let StmtKind::Expr(expr) = &prev.kind
+                        && let ExprKind::Block(..) = expr.kind
+                        && let Some(stmt) = stmts.pop()
+                    {
+                        // We've encountered a binop following a block, like `{1} + 2`. In order to
+                        // avoid additional errors pointing at the prior block, replace it with a
+                        // placeholder.
+                        stmts.push(self.mk_stmt_err(stmt.span, guar));
+                    }
                     self.recover_stmt_(SemiColonMode::Ignore, BlockMode::Ignore);
                     self.mk_stmt_err(self.token.span, guar)
                 }
@@ -1067,7 +1082,7 @@ impl<'a> Parser<'a> {
                             let res =
                                 self.check_mistyped_turbofish_with_multiple_type_params(e, expr);
 
-                            Some(if recover.no() {
+                            Some(if recover.no(self) {
                                 res?
                             } else {
                                 res.unwrap_or_else(|mut e| {

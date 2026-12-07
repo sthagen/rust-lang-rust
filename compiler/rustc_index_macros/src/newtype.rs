@@ -24,6 +24,7 @@ impl Parse for Newtype {
         let mut encodable = false;
         let mut ord = false;
         let mut stable_hash = false;
+        let mut default = false;
         let mut gate_rustc_only = quote! {};
         let mut gate_rustc_only_cfg = quote! { all() };
 
@@ -44,6 +45,10 @@ impl Parse for Newtype {
                 }
                 "stable_hash" => {
                     stable_hash = true;
+                    false
+                }
+                "default" => {
+                    default = true;
                     false
                 }
                 "max" => {
@@ -185,6 +190,19 @@ impl Parse for Newtype {
             quote! {}
         };
 
+        let default_impl = if default {
+            quote! {
+                impl std::default::Default for #name {
+                    #[inline]
+                    fn default() -> Self {
+                        Self::ZERO
+                    }
+                }
+            }
+        } else {
+            quote! {}
+        };
+
         let debug_impl = quote! {
             impl ::std::fmt::Debug for #name {
                 fn fmt(&self, fmt: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -196,7 +214,11 @@ impl Parse for Newtype {
         Ok(Self(quote! {
             #(#attrs)*
             #[derive(Clone, Copy)]
-            #[cfg_attr(#gate_rustc_only_cfg, rustc_pass_by_value)]
+            #[cfg_attr(
+                #gate_rustc_only_cfg,
+                cfg_attr(bootstrap, rustc_pass_by_value),
+                cfg_attr(not(bootstrap), lint::pass_by_value)
+            )]
             #vis struct #name {
                 #[cfg(not(#gate_rustc_only_cfg))]
                 private_use_as_methods_instead: u32,
@@ -322,6 +344,8 @@ impl Parse for Newtype {
             #step
 
             #stable_hash_impl
+
+            #default_impl
 
             impl From<#name> for u32 {
                 #[inline]

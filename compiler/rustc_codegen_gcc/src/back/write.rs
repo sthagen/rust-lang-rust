@@ -8,7 +8,7 @@ use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
 use rustc_fs_util::link_or_copy;
 use rustc_log::tracing::debug;
-use rustc_session::config::OutputType;
+use rustc_session::output::OutputType;
 use rustc_target::spec::SplitDebuginfo;
 
 use crate::diagnostics::CopyBitcode;
@@ -70,20 +70,26 @@ pub(crate) fn codegen(
             }
         }
 
-        if config.emit_ir {
+        let llvm_ir = if config.emit_ir {
             let out =
                 cgcx.output_filenames.temp_path_for_cgu(OutputType::LlvmAssembly, &module.name);
-            std::fs::write(out, "").expect("write file");
-        }
+            std::fs::write(&out, "").expect("write file");
+            Some(out)
+        } else {
+            None
+        };
 
-        if config.emit_asm {
+        let assembly = if config.emit_asm {
             let _timer =
                 prof.generic_activity_with_arg("GCC_module_codegen_emit_asm", &*module.name);
             let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &module.name);
             context.compile_to_file(OutputKind::Assembler, path.to_str().expect("path to str"));
-        }
+            Some(path)
+        } else {
+            None
+        };
 
-        match config.emit_obj {
+        let object = match config.emit_obj {
             EmitObj::ObjectCode(_) => {
                 let _timer =
                     prof.generic_activity_with_arg("GCC_module_codegen_emit_obj", &*module.name);
@@ -131,7 +137,6 @@ pub(crate) fn codegen(
 
                     if fat_lto {
                         let lto_path = format!("{}.lto", path);
-                        // cSpell:disable
                         // FIXME(antoyo): The LTO frontend generates the following warning:
                         // ../build_sysroot/sysroot_src/library/core/src/num/dec2flt/lemire.rs:150:15: warning: type of ‘_ZN4core3num7dec2flt5table17POWER_OF_FIVE_12817ha449a68fb31379e4E’ does not match original declaration [-Wlto-type-mismatch]
                         // 150 |     let (lo5, hi5) = POWER_OF_FIVE_128[index];
@@ -139,7 +144,6 @@ pub(crate) fn codegen(
                         // lto1: note: ‘_ZN4core3num7dec2flt5table17POWER_OF_FIVE_12817ha449a68fb31379e4E’ was previously declared here
                         //
                         // This option is to mute it to make the UI tests pass with LTO enabled.
-                        // cSpell:enable
                         context.add_driver_option("-Wno-lto-type-mismatch");
                         // NOTE: this doesn't actually generate an executable. With the above
                         // flags, it combines the .o files together in another .o.
@@ -172,11 +176,13 @@ pub(crate) fn codegen(
                         obj_out.to_str().expect("path to str"),
                     );
                 }
+
+                Some(obj_out)
             }
 
             EmitObj::Bitcode => {
                 debug!("copying bitcode {:?} to obj {:?}", bc_out, obj_out);
-                if let Err(err) = link_or_copy(&bc_out, &obj_out) {
+                if let Err(err) = link_or_copy(&bc_out, &obj_out, true /* allow_overwrite */) {
                     dcx.emit_err(CopyBitcode { err });
                 }
 
@@ -184,20 +190,33 @@ pub(crate) fn codegen(
                     debug!("removing_bitcode {:?}", bc_out);
                     ensure_removed(dcx, &bc_out);
                 }
+
+                Some(obj_out)
             }
 
-            EmitObj::None => {}
+            EmitObj::None => None,
+        };
+
+        // FIXME(bjorn3) where is the .dwo path passed to GCC and when does GCC emit .dwo files?
+        let emit_dwarf_obj =
+            cgcx.target_can_use_split_dwarf && cgcx.split_debuginfo == SplitDebuginfo::Unpacked;
+        let dwarf_object =
+            emit_dwarf_obj.then(|| cgcx.output_filenames.temp_path_dwo_for_cgu(&module.name));
+
+        let bytecode = config
+            .emit_bc
+            .then(|| cgcx.output_filenames.temp_path_for_cgu(OutputType::Bitcode, &module.name));
+        CompiledModule {
+            name: module.name,
+            kind: module.kind,
+            object,
+            global_asm_object: None,
+            dwarf_object,
+            bytecode,
+            assembly,
+            llvm_ir,
         }
     }
-
-    module.into_compiled_module(
-        config.emit_obj != EmitObj::None,
-        cgcx.target_can_use_split_dwarf && cgcx.split_debuginfo == SplitDebuginfo::Unpacked,
-        config.emit_bc,
-        config.emit_asm,
-        config.emit_ir,
-        &cgcx.output_filenames,
-    )
 }
 
 pub(crate) fn save_temp_bitcode(

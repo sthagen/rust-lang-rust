@@ -30,7 +30,6 @@ use rustc_attr_ir::{CguFields, CguKind, find_attr};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_errors::{DiagArgValue, IntoDiagArg};
 use rustc_hir::def_id::LOCAL_CRATE;
-use rustc_middle::mono::CodegenUnitNameBuilder;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_span::{Span, Symbol};
@@ -111,7 +110,7 @@ impl<'tcx> AssertModuleSource<'tcx> {
 
             if !self.check_config(cfg) {
                 debug!("check_attr: config does not match, ignoring attr");
-                return;
+                continue;
             }
 
             let user_path = module.as_str();
@@ -140,12 +139,8 @@ impl<'tcx> AssertModuleSource<'tcx> {
 
             let cgu_path_components = iter.collect::<Vec<_>>();
 
-            let cgu_name_builder = &mut CodegenUnitNameBuilder::new(self.tcx);
-            let cgu_name = cgu_name_builder.build_cgu_name(
-                LOCAL_CRATE,
-                cgu_path_components,
-                cgu_special_suffix,
-            );
+            let cgu_name =
+                self.tcx.build_cgu_name(LOCAL_CRATE, cgu_path_components, cgu_special_suffix);
 
             debug!("mapping '{user_path}' to cgu name '{cgu_name}'");
 

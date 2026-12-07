@@ -1,4 +1,5 @@
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::thin_vec::ThinVec;
 use rustc_index::IndexVec;
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext};
 use rustc_middle::mir::*;
@@ -32,7 +33,7 @@ fn insert_null_check<'tcx>(
     pointee_ty: Ty<'tcx>,
     context: PlaceContext,
     local_decls: &mut IndexVec<Local, LocalDecl<'tcx>>,
-    stmts: &mut Vec<Statement<'tcx>>,
+    stmts: &mut ThinVec<Statement<'tcx>>,
     source_info: SourceInfo,
 ) -> PointerCheck<'tcx> {
     // Cast the pointer to a *const ().
@@ -69,8 +70,12 @@ fn insert_null_check<'tcx>(
         // Other usages of null pointers only are UB if the pointee is not a ZST.
         _ => {
             let size_of = tcx.require_lang_item(LangItem::SizeOf, source_info.span);
-            let size_of =
-                Operand::unevaluated_constant(tcx, size_of, &[pointee_ty.into()], source_info.span);
+            let size_of = Operand::unevaluated_constant(
+                tcx,
+                size_of,
+                tcx.mk_args(&[pointee_ty.into()]),
+                source_info.span,
+            );
 
             let pointee_should_be_checked =
                 local_decls.push(LocalDecl::with_source_info(tcx.types.bool, source_info)).into();

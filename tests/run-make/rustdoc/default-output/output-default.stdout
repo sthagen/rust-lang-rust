@@ -82,6 +82,9 @@ Options:
         --sort-modules-by-appearance 
                         sort modules by where they appear in the program,
                         rather than alphabetically
+        --crate-list-heading TEXT
+                        heading under which to list this crate in the sidebar
+                        crate list
         --default-theme THEME
                         Set the default theme. THEME should be the theme name,
                         generally lowercase. If an unknown default theme is
@@ -127,6 +130,9 @@ Options:
                         `forbid` level.
         --remap-path-prefix FROM=TO
                         Remap source names in compiler messages
+        --remap-path-scope [macro,diagnostics,documentation,debuginfo,coverage,object,all]
+                        Defines which scopes of paths should be remapped by
+                        `--remap-path-prefix`
         --index-page PATH
                         Markdown file to be used as index page
         --enable-index-page 
@@ -137,8 +143,7 @@ Options:
                         to reach the documentation root.
         --persist-doctests PATH
                         Directory to persist doctest executables into
-        --show-coverage 
-                        calculate percentage of public items with
+        --coverage      calculate percentage of public items with
                         documentation
         --test-runtool The tool to run tests with when building for a different target than host
                         
@@ -162,9 +167,6 @@ Options:
                         Force all doctests to be compiled as a single binary,
                         instead of one binary per test. If merging fails,
                         rustdoc will emit a hard error.
-        --remap-path-scope [macro,diagnostics,debuginfo,coverage,object,all]
-                        Defines which scopes of paths should be remapped by
-                        `--remap-path-prefix`
         --show-type-layout 
                         Include the memory layout of types in the docs
         --no-capture    Don't capture stdout and stderr of tests

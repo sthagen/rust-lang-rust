@@ -32,10 +32,12 @@ use rustc_middle::middle::debugger_visualizer::DebuggerVisualizerFile;
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::middle::exported_symbols::SymbolExportKind;
 use rustc_session::config::{
-    self, CFGuard, DebugInfo, InstrumentMcount, LinkerFeaturesCli, LinkerJobs, OutFileName,
-    OutputFilenames, OutputType, PrintKind, SplitDwarfKind, Strip,
+    self, CFGuard, DebugInfo, InstrumentMcount, JobsMode, LinkerFeaturesCli, LinkerJobs,
+    OutFileName, OutputFilenames, PrintKind, SplitDwarfKind, Strip,
 };
-use rustc_session::output::{check_file_is_writeable, invalid_output_for_target, out_filename};
+use rustc_session::output::{
+    OutputType, check_file_is_writeable, invalid_output_for_target, out_filename,
+};
 use rustc_session::search_paths::PathKind;
 /// For all the linkers we support, and information they might
 /// need out of the shared crate context before we get rid of it.
@@ -44,7 +46,7 @@ use rustc_span::{Symbol, bug};
 use rustc_structures::{CrateType, NativeLibKind};
 use rustc_target::spec::crt_objects::CrtObjects;
 use rustc_target::spec::{
-    BinaryFormat, Cc, CfgAbi, Env, LinkOutputKind, LinkSelfContainedComponents,
+    Arch, BinaryFormat, Cc, CfgAbi, Env, LinkOutputKind, LinkSelfContainedComponents,
     LinkSelfContainedDefault, LinkerFeatures, LinkerFlavor, LinkerFlavorCli, Lld, Os, RelocModel,
     RelroLevel, SanitizerSet, SplitDebuginfo,
 };
@@ -310,23 +312,18 @@ pub fn link_binary(
     codegen_backend: &'static str,
 ) {
     let _timer = sess.timer("link_binary");
-    let output_metadata = sess.opts.output_types.contains_key(&OutputType::Metadata);
     let mut tempfiles_for_stdout_output: Vec<PathBuf> = Vec::new();
     let mut rmeta_link_cache = RmetaLinkCache::default();
 
-    if outputs.outputs.should_link() {
-        sess.time("check_externally_implementable_item_linkage", || {
-            check_externally_implementable_item_linkage(sess, &crate_info);
-        });
-        sess.dcx().abort_if_errors();
-    }
+    sess.time("check_externally_implementable_item_linkage", || {
+        check_externally_implementable_item_linkage(sess, &crate_info);
+    });
+
+    sess.dcx().abort_if_errors();
 
     for &crate_type in &crate_info.crate_types {
         // Ignore executable crates if we have -Z no-codegen, as they will error.
-        if (sess.opts.unstable_opts.no_codegen || !sess.opts.output_types.should_codegen())
-            && !output_metadata
-            && crate_type == CrateType::Executable
-        {
+        if sess.opts.unstable_opts.no_codegen && crate_type == CrateType::Executable {
             continue;
         }
 
@@ -395,6 +392,7 @@ pub fn link_binary(
                         &crate_info,
                         &metadata,
                         path.as_ref(),
+                        outputs,
                         codegen_backend,
                     );
                 }
@@ -1239,6 +1237,7 @@ fn link_natively(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     tmpdir: &Path,
+    outputs: &OutputFilenames,
     codegen_backend: &'static str,
 ) {
     info!("preparing {:?} to {:?}", crate_type, out_filename);
@@ -1254,6 +1253,18 @@ fn link_natively(
         should_archive.then(|| tmpdir.join(out_filename.file_name().unwrap()).with_extension("so"));
     let temp_filename = archive_member.as_deref().unwrap_or(out_filename);
 
+    // Follow the same naming convention as regular codegen objects.
+    let metadata_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_metadata");
+    let symbols_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_symbols");
+
+    // Clean up the generated linker inputs even if linking fails.
+    let _cleanup = rustc_data_structures::defer(|| {
+        if !sess.opts.cg.save_temps {
+            ensure_removed(sess.dcx(), &metadata_object);
+            ensure_removed(sess.dcx(), &symbols_object);
+        }
+    });
+
     let (mut cmd, jobserver_tokens) = linker_with_args(
         &linker_path,
         flavor,
@@ -1262,6 +1273,8 @@ fn link_natively(
         rmeta_link_cache,
         crate_type,
         tmpdir,
+        &metadata_object,
+        &symbols_object,
         temp_filename,
         compiled_modules,
         crate_info,
@@ -1336,12 +1349,12 @@ fn link_natively(
         if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, Lld::Yes))
             && unknown_arg_regex.is_match(&out)
             && out.contains("-fuse-ld=lld")
-            && cmd.get_args().iter().any(|e| e.to_string_lossy() == "-fuse-ld=lld")
+            && cmd.get_args().iter().any(|e| e == "-fuse-ld=lld")
         {
             info!("linker output: {:?}", out);
             info!("The linker driver does not support `-fuse-ld=lld`. Retrying without it.");
             for arg in cmd.take_args() {
-                if arg.to_string_lossy() != "-fuse-ld=lld" {
+                if arg != "-fuse-ld=lld" {
                     cmd.arg(arg);
                 }
             }
@@ -1349,17 +1362,69 @@ fn link_natively(
             continue;
         }
 
-        // Detect '-static-pie' used with an older version of gcc or clang not supporting it.
-        // Fallback from '-static-pie' to '-static' in that case.
+        // Check if linking failed with an error message that the linker doesn't recognise the
+        // cortex-a53 mitigation. We pass `-mfix-cortex-a53-843419` to CC-based linker drivers,
+        // which forward `--fix-cortex-a53-843419` to the linker itself, but either component may
+        // not recognise each flag. Notably this was only added to Clang in version 21.
         if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, _))
             && unknown_arg_regex.is_match(&out)
-            && (out.contains("-static-pie") || out.contains("--no-dynamic-linker"))
-            && cmd.get_args().iter().any(|e| e == "-static-pie")
+            && out.contains("fix-cortex-a53-843419")
+            && cmd.get_args().iter().any(|e| e == "-mfix-cortex-a53-843419")
         {
             info!("linker output: {:?}", out);
-            warn!(
-                "Linker does not support -static-pie command line option. Retrying with -static instead."
+            info!(
+                "The linker or linker driver do not support `fix-cortex-a53-843419`. Retrying without it."
             );
+            for arg in cmd.take_args() {
+                if arg != "-mfix-cortex-a53-843419" {
+                    cmd.arg(arg);
+                }
+            }
+            info!("{cmd:?}");
+            continue;
+        }
+
+        // Check if linking failed with an error message that indicates the linker doesn't
+        // recognize the `--no-rosegment` option. Some targets (e.g. LoongArch) pass it by default,
+        // but older GNU ld and some other linkers do not support it. If so, re-perform the link
+        // step without it.
+        let is_no_rosegment_arg =
+            |arg: &OsString| arg == "-Wl,--no-rosegment" || arg == "--no-rosegment";
+        if matches!(flavor, LinkerFlavor::Gnu(..))
+            && unknown_arg_regex.is_match(&out)
+            && out.contains("no-rosegment")
+            && cmd.get_args().iter().any(is_no_rosegment_arg)
+        {
+            info!("linker output: {:?}", out);
+            info!("The linker does not support `--no-rosegment`. Retrying without it.");
+            for arg in cmd.take_args() {
+                if !is_no_rosegment_arg(&arg) {
+                    cmd.arg(arg);
+                }
+            }
+            info!("{cmd:?}");
+            continue;
+        }
+
+        // Detect '-static-pie' used with an older version of gcc or clang not supporting it,
+        // or with glibc that's missing crt objects, e.g. for arches that don't support it.
+        // Fallback from '-static-pie' to '-static' in either case.
+        let mut static_pie_message = None;
+        if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, _))
+            && cmd.get_args().iter().any(|e| e == "-static-pie")
+        {
+            if unknown_arg_regex.is_match(&out)
+                && (out.contains("-static-pie") || out.contains("--no-dynamic-linker"))
+            {
+                static_pie_message =
+                    Some("Linker does not support -static-pie command line option.");
+            } else if Regex::new(r"cannot (find|open) g?rcrt1\.o:").unwrap().is_match(&out) {
+                static_pie_message = Some("C library is missing static-PIE startup objects.");
+            }
+        }
+        if let Some(message) = static_pie_message {
+            info!("linker output: {:?}", out);
+            warn!("{message} Retrying with -static instead.");
             // Mirror `add_(pre,post)_link_objects` to replace CRT objects.
             let self_contained_crt_objects = self_contained_components.is_crt_objects_enabled();
             let opts = &sess.target;
@@ -2397,6 +2462,16 @@ fn add_post_link_objects(
 /// Add arbitrary "pre-link" args defined by the target spec or from command line.
 /// FIXME: Determine where exactly these args need to be inserted.
 fn add_pre_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor) {
+    // Emit the CC flag for the A53 mitigation early, as later linker args can override it if
+    // required with `-mno-fix-cortex-a53-843419`
+    if sess.target.arch == Arch::AArch64
+        && !sess.target.is_like_darwin
+        && sess.target.os != Os::Windows
+        && matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, ..))
+    {
+        cmd.cc_arg("-mfix-cortex-a53-843419");
+    }
+
     if let Some(args) = sess.target.pre_link_args.get(&flavor) {
         cmd.verbatim_args(args.iter().map(Deref::deref));
     }
@@ -2497,7 +2572,7 @@ fn add_post_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor
 fn add_linked_symbol_object(
     cmd: &mut dyn Linker,
     sess: &Session,
-    tmpdir: &Path,
+    symbols_path: &Path,
     crate_type: CrateType,
     linked_symbols: &[(String, SymbolExportKind)],
     exported_symbols: &[SymbolExport],
@@ -2632,12 +2707,11 @@ fn add_linked_symbol_object(
         file.append_section_data(section, drectve.as_bytes(), 1);
     }
 
-    let path = tmpdir.join("symbols.o");
-    let result = std::fs::write(&path, file.write().unwrap());
-    if let Err(error) = result {
-        sess.dcx().emit_fatal(diagnostics::FailedToWrite { path, error });
-    }
-    cmd.add_object(&path);
+    fs::write(symbols_path, file.write().unwrap()).unwrap_or_else(|error| {
+        sess.dcx()
+            .emit_fatal(diagnostics::FailedToWrite { path: symbols_path.to_path_buf(), error })
+    });
+    cmd.add_object(symbols_path);
 }
 
 /// Add object files containing code from the current crate.
@@ -2677,7 +2751,7 @@ fn add_local_crate_metadata_objects(
     sess: &Session,
     archive_builder_builder: &dyn ArchiveBuilderBuilder,
     crate_type: CrateType,
-    tmpdir: &Path,
+    metadata_path: &Path,
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
 ) {
@@ -2690,9 +2764,11 @@ fn add_local_crate_metadata_objects(
             &metadata,
             &crate_info.metadata_symbol,
         );
-        let obj = emit_wrapper_file(sess, &data, tmpdir, "rmeta.o");
-
-        cmd.add_object(&obj);
+        fs::write(metadata_path, data).unwrap_or_else(|error| {
+            sess.dcx()
+                .emit_fatal(diagnostics::FailedToWrite { path: metadata_path.to_path_buf(), error })
+        });
+        cmd.add_object(metadata_path);
     }
 }
 
@@ -2875,6 +2951,8 @@ fn linker_with_args(
     rmeta_link_cache: &mut RmetaLinkCache,
     crate_type: CrateType,
     tmpdir: &Path,
+    metadata_object: &Path,
+    symbols_object: &Path,
     out_filename: &Path,
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
@@ -2935,7 +3013,7 @@ fn linker_with_args(
     add_linked_symbol_object(
         cmd,
         sess,
-        tmpdir,
+        symbols_object,
         crate_type,
         &crate_info.linked_symbols[&crate_type],
         &export_symbols,
@@ -2977,7 +3055,7 @@ fn linker_with_args(
         sess,
         archive_builder_builder,
         crate_type,
-        tmpdir,
+        metadata_object,
         crate_info,
         metadata,
     );
@@ -3167,32 +3245,37 @@ fn linker_with_args(
 
     // Only LLD supports controlling parallelism at the moment.
     let mut tokens = Vec::new();
-    if let LinkerJobs::Explicit(limit) = sess.opts.jobs.linker
+    if let LinkerJobs::Explicit(mode) = sess.opts.jobs.linker
         && flavor.uses_lld()
     {
-        // Try obtaining as many jobserver tokens as possible (within the limit) to run parallel
-        // linking. One token is available implicitly since we are running on the main thread.
-        let client = jobserver::client();
+        let threads = if let JobsMode::Parallel(limit) = mode {
+            // Try obtaining as many jobserver tokens as possible (within the limit) to run parallel
+            // linking. One token is available implicitly since we are running on the main thread.
+            let client = jobserver::client();
 
-        let mut unsupported = false;
-        for _ in 0..limit.get() - 1 {
-            match client.try_acquire() {
-                Ok(Some(token)) => tokens.push(token),
-                Ok(None) => {}
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    assert!(tokens.is_empty());
-                    unsupported = true;
-                    break;
+            let mut unsupported = false;
+            for _ in 0..limit.get() - 1 {
+                match client.try_acquire() {
+                    Ok(Some(token)) => tokens.push(token),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        assert!(tokens.is_empty());
+                        unsupported = true;
+                        break;
+                    }
+                    Err(e) => bug!("IO error when acquiring jobserver token: {e}"),
                 }
-                Err(e) => bug!("IO error when acquiring jobserver token: {e}"),
             }
-        }
+
+            // Error on the side of oversubscription if non-blocking token acquiring is unsupported.
+            // Linking is typically the last step in a multi-crate project build,
+            // so the resources should usually be free.
+            if unsupported { limit.get() } else { 1 + tokens.len() }
+        } else {
+            1
+        };
 
         let prefix = if sess.target.is_like_windows { "/threads:" } else { "--threads=" };
-        // Error on the side of oversubscription if non-blocking token acquiring is unsupported.
-        // Linking is typically the last step in a multi-crate project build,
-        // so the resources should usually be free.
-        let threads = if unsupported { limit.get() } else { 1 + tokens.len() };
         cmd.link_arg(format!("{prefix}{threads}"));
     }
 
@@ -3247,8 +3330,11 @@ fn add_order_independent_options(
             "--target-cpu",
             &crate_info.target_cpu,
         ]);
-        if crate_info.target_features.len() > 0 {
-            cmd.link_arg(&format!("--target-feature={}", &crate_info.target_features.join(",")));
+        if crate_info.backend_target_features.len() > 0 {
+            cmd.link_arg(&format!(
+                "--target-feature={}",
+                &crate_info.backend_target_features.join(",")
+            ));
         }
     } else if flavor == LinkerFlavor::Bpf {
         cmd.link_args(&["--cpu", &crate_info.target_cpu]);

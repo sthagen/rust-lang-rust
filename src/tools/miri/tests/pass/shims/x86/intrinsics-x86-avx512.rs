@@ -1,7 +1,7 @@
 // We're testing x86 target specific features
 //@only-target: x86_64 i686
-//@compile-flags: -C target-feature=+avx512f,+avx512vl,+avx512bw,+avx512bitalg,+avx512vpopcntdq,+avx512vnni,+avx512vbmi
-//@run-native
+//@compile-flags: -C target-feature=+avx512f,+avx512vl,+avx512bw,+avx512bitalg,+avx512vpopcntdq,+avx512vnni,+avx512vbmi,+avx512ifma
+//@run-native: ignore-output
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -24,6 +24,7 @@ fn main() {
     assert!(is_x86_feature_detected!("avx512vpopcntdq"));
     assert!(is_x86_feature_detected!("avx512vnni"));
     assert!(is_x86_feature_detected!("avx512vbmi"));
+    assert!(is_x86_feature_detected!("avx512ifma"));
 
     unsafe {
         test_avx512();
@@ -33,7 +34,188 @@ fn main() {
         test_avx512ternarylogic();
         test_avx512vnni();
         test_avx512vbmi();
+        test_avx512_shifts();
+        test_mm512_permutex2var_epi32();
+        test_avx512ifma();
     }
+}
+
+#[target_feature(enable = "avx512bw")]
+unsafe fn test_avx512_shifts() {
+    let a = transmute([1u64, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
+    let counts = transmute([0u64, 1, 63, 64, 65, 256, 1 << 32, u64::MAX]);
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_sllv_epi64(a, counts)),
+        [1, u64::MAX - 1, 1 << 63, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_srlv_epi64(a, counts)),
+        [1, u64::MAX >> 1, 1, 0, 0, 0, 0, 0],
+    );
+
+    // Test large (greater than u32::MAX) shift values for 64-bit arithmetic shifts.
+    // Only the lowest 64bits of this matter: this is a shift by (2^48).
+    let shift = _mm_set_epi64x(0, 1 << 48);
+    let values = _mm_set_epi64x(-100, 100);
+    assert_eq!(transmute::<_, [i64; 2]>(_mm_sra_epi64(values, shift)), [0i64, -1]);
+
+    // Only the lowest 64 bits of this matter: this is a shift by 4.
+    let shift = _mm_set_epi64x(0, 4);
+
+    // Test _mm_sra_epi64.
+    let values = _mm_set_epi64x(-32, -16);
+    assert_eq!(transmute::<_, [i64; 2]>(_mm_sra_epi64(values, shift)), [-1i64, -2]);
+
+    // Test _mm256_sra_epi64.
+    let values = _mm256_setr_epi64x(-16, -32, -64, -128);
+    assert_eq!(transmute::<_, [i64; 4]>(_mm256_sra_epi64(values, shift)), [-1i64, -2, -4, -8]);
+
+    // Test _mm512_{sll, srl, sra}_epi64.
+    let values = _mm512_setr_epi64(1, 2, 4, 8, 16, 32, 64, 128);
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_sll_epi64(values, shift)),
+        [16u64, 32, 64, 128, 256, 512, 1024, 2048],
+    );
+    let values = _mm512_setr_epi64(1, 2, 4, 8, 16, 32, 64, 128);
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_srl_epi64(values, shift)),
+        [0u64, 0, 0, 0, 1, 2, 4, 8],
+    );
+    let values = _mm512_setr_epi64(-1, -2, -4, -8, -16, -32, -64, -128);
+    assert_eq!(
+        transmute::<_, [i64; 8]>(_mm512_sra_epi64(values, shift)),
+        [-1i64, -1, -1, -1, -1, -2, -4, -8],
+    );
+
+    // Only the lowest 64 bits of this matter: this is a shift by 2.
+    let shift = _mm_set_epi64x(0, 2);
+
+    // Test _mm512_{sll, srl, sra}_epi32
+    #[rustfmt::skip]
+    let values = _mm512_setr_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+    );
+    assert_eq!(
+        transmute::<_, [u32; 16]>(_mm512_sll_epi32(values, shift)),
+        [0u32, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60],
+    );
+    #[rustfmt::skip]
+    let values = _mm512_setr_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+    );
+    assert_eq!(
+        transmute::<_, [u32; 16]>(_mm512_srl_epi32(values, shift)),
+        [0u32, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3],
+    );
+    #[rustfmt::skip]
+    let values = _mm512_setr_epi32(
+        0, 1, 2, 3, 4, 5, 6, 7,
+        -1, -2, -4, -8, -16, -32, -64, -128,
+    );
+    assert_eq!(
+        transmute::<_, [i32; 16]>(_mm512_sra_epi32(values, shift)),
+        [0i32, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -2, -4, -8, -16, -32],
+    );
+
+    // Test _mm512_{sll, srl, sra}_epi16
+    #[rustfmt::skip]
+    let values = _mm512_set_epi16(
+        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    );
+    #[rustfmt::skip]
+    assert_eq!(
+        transmute::<_, [u16; 32]>(_mm512_sll_epi16(values, shift)),
+        [
+            0u16, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
+            64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124,
+        ],
+    );
+    #[rustfmt::skip]
+    let values = _mm512_set_epi16(
+        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    );
+    #[rustfmt::skip]
+    assert_eq!(
+        transmute::<_, [u16; 32]>(_mm512_srl_epi16(values, shift)),
+        [
+            0u16, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+            4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+        ],
+    );
+    #[rustfmt::skip]
+    let values = _mm512_set_epi16(
+        -1, -16384, -8192, -4096, -2048, -1024, -512, -256,
+        15, 14, 13, 12, 11, 10, 9, 8,
+        -128, -64, -32, -16, -8, -4, -2, -1,
+        7, 6, 5, 4, 3, 2, 1, 0,
+    );
+    #[rustfmt::skip]
+    assert_eq!(
+        transmute::<_, [i16; 32]>(_mm512_sra_epi16(values, shift)),
+        [
+            0i16, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -2, -4, -8, -16, -32,
+            2i16, 2, 2, 2, 3, 3, 3, 3, -64, -128, -256, -512, -1024, -2048, -4096, -1,
+        ],
+    );
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn test_mm512_permutex2var_epi32() {
+    let a = transmute([0i32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let b = transmute([16i32, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+    let indices = transmute([0i32, 15, 16, 31, 32, 47, 48, 63, -1, i32::MIN, 17, 2, 30, 13, 29, 4]);
+    assert_eq!(
+        transmute::<_, [i32; 16]>(_mm512_permutex2var_epi32(a, indices, b)),
+        [0, 15, 16, 31, 0, 15, 16, 31, 31, 0, 17, 2, 30, 13, 29, 4],
+    );
+}
+
+#[target_feature(enable = "avx512ifma")]
+unsafe fn test_avx512ifma() {
+    const M: u64 = (1 << 52) - 1;
+    let accumulator =
+        transmute([0u64, 0, 0, u64::MAX, u64::MAX, 1 << 63, 0xabc0_0000_0000_0000, 7]);
+    let a = transmute([M, M, 1 << 52, M, 1, M, u64::MAX, 0]);
+    let b = transmute([M, 1 << 51, u64::MAX, M, M, M, u64::MAX, u64::MAX]);
+    // In lane 3, a[3] * b[3] = M * M = (M - 1) * 2^52 + 1.
+    // The product's low 52 bits are 1, and its high 52 bits are M - 1.
+    // Adding to accumulator[3] = u64::MAX, both overflow:
+    // _mm512_madd52lo_epu64(...)[3] = (u64::MAX + 1) mod 2^64 = 0.
+    // _mm512_madd52hi_epu64(...)[3] = (u64::MAX + (M - 1)) mod 2^64 = M - 2.
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_madd52lo_epu64(accumulator, a, b)),
+        [1, 1 << 51, 0, 0, M - 1, (1 << 63) + 1, 0xabc0_0000_0000_0001, 7],
+    );
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_madd52hi_epu64(accumulator, a, b)),
+        [M - 1, (1 << 51) - 1, 0, M - 2, u64::MAX, (1 << 63) + M - 1, 0xabcf_ffff_ffff_fffe, 7],
+    );
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_mask_madd52lo_epu64(accumulator, 0x55, a, b)),
+        [1, 0, 0, u64::MAX, M - 1, 1 << 63, 0xabc0_0000_0000_0001, 7],
+    );
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_maskz_madd52hi_epu64(0x55, accumulator, a, b)),
+        [M - 1, 0, 0, 0, u64::MAX, 0, 0xabcf_ffff_ffff_fffe, 0],
+    );
+
+    let accumulator = transmute([0x0a00_0000_0000, u64::MAX, 0, 7, 0, 0, u64::MAX, 1 << 63]);
+    let a =
+        transmute([0x0b00_0000_0004, M, 0xfff0_0000_0000_0003, 1, M, 0, 2, 0x0008_0000_0000_0001]);
+    let b =
+        transmute([0x0c00_0000_0003, M, 1, 0xfff0_0000_0000_0003, M, 0, 3, 0x0008_0000_0000_0007]);
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_madd52lo_epu64(accumulator, a, b)),
+        [0x5b00_0000_000c, 0, 3, 10, 1, 0, 5, 0x8000_0000_0000_0007],
+    );
+    assert_eq!(
+        transmute::<_, [u64; 8]>(_mm512_madd52hi_epu64(accumulator, a, b)),
+        [0x0a08_4000_0000, M - 2, 0, 7, M - 1, 0, u64::MAX, 0x8004_0000_0000_0004],
+    );
 }
 
 #[target_feature(enable = "avx512bw")]
@@ -545,6 +727,80 @@ unsafe fn test_avx512ternarylogic() {
         assert_eq_m128i(r, e);
     }
     test_mm_ternarylogic_epi32();
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn test_mm512_ternarylogic_epi64() {
+        let a = _mm512_set4_epi64(0b100, 0b110, 0b001, 0b101);
+        let b = _mm512_set4_epi64(0b010, 0b011, 0b001, 0b110);
+        let c = _mm512_set4_epi64(0b001, 0b000, 0b001, 0b111);
+
+        // Identity of A.
+        let r = _mm512_ternarylogic_epi64::<0b1111_0000>(a, b, c);
+        assert_eq_m512i(r, a);
+
+        // Bitwise xor.
+        let r = _mm512_ternarylogic_epi64::<0b10010110>(a, b, c);
+        let e = _mm512_set4_epi64(0b111, 0b101, 0b001, 0b100);
+        assert_eq_m512i(r, e);
+
+        // Majority (2 or more bits set).
+        let r = _mm512_ternarylogic_epi64::<0b1110_1000>(a, b, c);
+        let e = _mm512_set4_epi64(0b000, 0b010, 0b001, 0b111);
+        assert_eq_m512i(r, e);
+
+        // Every bit of every lane: with these inputs, bit `i` indexes the table with
+        // `i % 8`, so the result is the table repeated in every byte.
+        let a = _mm512_set1_epi64(0xF0F0_F0F0_F0F0_F0F0_u64 as i64);
+        let b = _mm512_set1_epi64(0xCCCC_CCCC_CCCC_CCCC_u64 as i64);
+        let c = _mm512_set1_epi64(0xAAAA_AAAA_AAAA_AAAA_u64 as i64);
+        let r = _mm512_ternarylogic_epi64::<0x6C>(a, b, c);
+        assert_eq_m512i(r, _mm512_set1_epi64(0x6C6C_6C6C_6C6C_6C6C));
+    }
+    test_mm512_ternarylogic_epi64();
+
+    #[target_feature(enable = "avx512f,avx512vl")]
+    unsafe fn test_mm256_ternarylogic_epi64() {
+        let a = _mm256_setr_epi64x(0b100, 0b110, 0b001, 0b101);
+        let b = _mm256_setr_epi64x(0b010, 0b011, 0b001, 0b110);
+        let c = _mm256_setr_epi64x(0b001, 0b000, 0b001, 0b111);
+
+        // Identity of A.
+        let r = _mm256_ternarylogic_epi64::<0b1111_0000>(a, b, c);
+        assert_eq_m256i(r, a);
+
+        // Bitwise xor.
+        let r = _mm256_ternarylogic_epi64::<0b10010110>(a, b, c);
+        let e = _mm256_setr_epi64x(0b111, 0b101, 0b001, 0b100);
+        assert_eq_m256i(r, e);
+
+        // Majority (2 or more bits set).
+        let r = _mm256_ternarylogic_epi64::<0b1110_1000>(a, b, c);
+        let e = _mm256_setr_epi64x(0b000, 0b010, 0b001, 0b111);
+        assert_eq_m256i(r, e);
+    }
+    test_mm256_ternarylogic_epi64();
+
+    #[target_feature(enable = "avx512f,avx512vl")]
+    unsafe fn test_mm_ternarylogic_epi64() {
+        let a = _mm_set_epi64x(0b100, 0b110);
+        let b = _mm_set_epi64x(0b010, 0b011);
+        let c = _mm_set_epi64x(0b001, 0b000);
+
+        // Identity of A.
+        let r = _mm_ternarylogic_epi64::<0b1111_0000>(a, b, c);
+        assert_eq_m128i(r, a);
+
+        // Bitwise xor.
+        let r = _mm_ternarylogic_epi64::<0b10010110>(a, b, c);
+        let e = _mm_set_epi64x(0b111, 0b101);
+        assert_eq_m128i(r, e);
+
+        // Majority (2 or more bits set).
+        let r = _mm_ternarylogic_epi64::<0b1110_1000>(a, b, c);
+        let e = _mm_set_epi64x(0b000, 0b010);
+        assert_eq_m128i(r, e);
+    }
+    test_mm_ternarylogic_epi64();
 }
 
 #[target_feature(enable = "avx512vnni")]
@@ -764,10 +1020,104 @@ unsafe fn test_avx512bw() {
         assert_eq_m512i(_mm512_packus_epi32(a, b), dst);
     }
     test_mm512_packus_epi32();
+
+    #[target_feature(enable = "avx512bw")]
+    unsafe fn test_mm512_avg_epu8() {
+        let a = _mm512_set1_epi8(1);
+        let b = _mm512_set1_epi8(1);
+        let r = _mm512_avg_epu8(a, b);
+        let e = _mm512_set1_epi8(1);
+        assert_eq_m512i(r, e);
+
+        // Intermediary sum can overflow, but the final result not.
+        let a = _mm512_set1_epi8(u8::MAX as i8);
+        let b = _mm512_set1_epi8((u8::MAX - 2) as i8);
+        let r = _mm512_avg_epu8(a, b);
+        let e = _mm512_set1_epi8((u8::MAX - 1) as i8);
+        assert_eq_m512i(r, e);
+
+        // Odd sums are rounded up.
+        let a = _mm512_set1_epi8(3);
+        let b = _mm512_set1_epi8(6);
+        let r = _mm512_avg_epu8(a, b);
+        let e = _mm512_set1_epi8(5);
+        assert_eq_m512i(r, e);
+    }
+    test_mm512_avg_epu8();
+
+    #[target_feature(enable = "avx512bw")]
+    unsafe fn test_mm512_avg_epu16() {
+        let a = _mm512_set1_epi16(1);
+        let b = _mm512_set1_epi16(1);
+        let r = _mm512_avg_epu16(a, b);
+        let e = _mm512_set1_epi16(1);
+        assert_eq_m512i(r, e);
+
+        // Intermediary sum can overflow, but the final result not.
+        let a = _mm512_set1_epi16(u16::MAX as i16);
+        let b = _mm512_set1_epi16((u16::MAX - 2) as i16);
+        let r = _mm512_avg_epu16(a, b);
+        let e = _mm512_set1_epi16((u16::MAX - 1) as i16);
+        assert_eq_m512i(r, e);
+
+        // Odd sums are rounded up.
+        let a = _mm512_set1_epi16(3);
+        let b = _mm512_set1_epi16(6);
+        let r = _mm512_avg_epu16(a, b);
+        let e = _mm512_set1_epi16(5);
+        assert_eq_m512i(r, e);
+    }
+    test_mm512_avg_epu16();
+
+    #[target_feature(enable = "avx512bw")]
+    unsafe fn test_mm512_mulhrs_epi16() {
+        #[rustfmt::skip]
+        let a = _mm512_set_epi16(
+            1, 2, 3, 4, 5, 6, 7, 8, i16::MAX, i16::MIN, i16::MIN, -32768, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        #[rustfmt::skip]
+        let b = _mm512_set_epi16(
+            4, 128, 4, 3, 32767, -1, -32768, 1, i16::MAX, i16::MIN, i16::MAX, -32768, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        #[rustfmt::skip]
+        let e = _mm512_set_epi16(
+            0, 0, 0, 0, 5, 0, -7, 0, i16::MAX - 1, i16::MIN, -i16::MAX, i16::MIN, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        );
+        let r = _mm512_mulhrs_epi16(a, b);
+        assert_eq_m512i(r, e);
+    }
+    test_mm512_mulhrs_epi16();
 }
 
 #[target_feature(enable = "avx512vbmi,avx512vl")]
 unsafe fn test_avx512vbmi() {
+    #[target_feature(enable = "avx512vbmi,avx512vl")]
+    unsafe fn test_mm256_permutex2var_epi8() {
+        let a = transmute([
+            0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ]);
+        let b = transmute([
+            32u8, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+            53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+        ]);
+        let indices = transmute([
+            0u8, 15, 16, 31, 32, 47, 48, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 223, 224,
+            255, 1, 17, 33, 49, 14, 30, 46, 62, 2, 18, 34, 50,
+        ]);
+        assert_eq!(
+            transmute::<_, [u8; 32]>(_mm256_permutex2var_epi8(a, indices, b)),
+            [
+                0, 15, 16, 31, 32, 47, 48, 63, 0, 31, 32, 63, 0, 31, 32, 63, 0, 31, 32, 63, 1, 17,
+                33, 49, 14, 30, 46, 62, 2, 18, 34, 50,
+            ],
+        );
+    }
+    test_mm256_permutex2var_epi8();
+
     #[target_feature(enable = "avx512vbmi")]
     unsafe fn test_mm512_permutex2var_epi8() {
         // For each index byte in `idx`: the low 6 bits (bits [5:0]) select

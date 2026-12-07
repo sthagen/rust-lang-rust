@@ -283,11 +283,8 @@ impl<'tcx> CompilerInterface<'tcx> {
 
     /// Return registered tool attributes with the given attribute name.
     ///
-    /// FIXME(jdonszelmann): may panic on non-tool attributes. After more attribute work, non-tool
-    /// attributes will simply return an empty list.
-    ///
-    /// Single segmented name like `#[clippy]` is specified as `&["clippy".to_string()]`.
-    /// Multi-segmented name like `#[rustfmt::skip]` is specified as `&["rustfmt".to_string(), "skip".to_string()]`.
+    /// For example, `#[rustfmt::skip]` can be specified as
+    /// `&["rustfmt".to_string(), "skip".to_string()]`.
     pub(crate) fn tool_attrs(&self, def_id: DefId, attr: &[Symbol]) -> Vec<Attribute> {
         self.with_cx(|tables, cx| {
             let did = tables[def_id];
@@ -390,6 +387,19 @@ impl<'tcx> CompilerInterface<'tcx> {
     /// Returns the representation options for this ADT
     pub(crate) fn adt_repr(&self, def: AdtDef) -> ReprOptions {
         self.with_cx(|tables, cx| cx.adt_repr(def.internal(tables, cx.tcx)).stable(tables, cx))
+    }
+
+    /// Returns whether this ADT is a phantom data
+    pub(crate) fn adt_is_phantom_data(&self, def: AdtDef) -> bool {
+        self.with_cx(|tables, cx| cx.adt_is_phantom_data(def.internal(tables, cx.tcx)))
+    }
+    /// Returns whether this ADT is manually drop
+    pub(crate) fn adt_is_manually_drop(&self, def: AdtDef) -> bool {
+        self.with_cx(|tables, cx| cx.adt_is_manually_drop(def.internal(tables, cx.tcx)))
+    }
+    /// Returns whether this ADT is unsafe cell
+    pub(crate) fn adt_is_unsafe_cell(&self, def: AdtDef) -> bool {
+        self.with_cx(|tables, cx| cx.adt_is_unsafe_cell(def.internal(tables, cx.tcx)))
     }
 
     /// Retrieve the function signature for the given generic arguments.

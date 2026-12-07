@@ -1,5 +1,4 @@
-//! Single-threaded reference-counting pointers. 'Rc' stands for 'Reference
-//! Counted'.
+//! Single-threaded reference-counting pointers. 'Rc' stands for 'Reference Counted'.
 //!
 //! The type [`Rc<T>`][`Rc`] provides shared ownership of a value of type `T`,
 //! allocated in the heap. Invoking [`clone`][clone] on [`Rc`] produces a new
@@ -141,7 +140,7 @@
 //! ```
 //!
 //! If our requirements change, and we also need to be able to traverse from
-//! `Owner` to `Gadget`, we will run into problems. An [`Rc`] pointer from `Owner`
+//! `Owner` to `Gadget`, we will run into problems. An [`Rc`] pointer from `Owner`
 //! to `Gadget` introduces a cycle. This means that their
 //! reference counts can never reach 0, and the allocation will never be destroyed:
 //! a memory leak. In order to get around this, we can use [`Weak`]
@@ -283,7 +282,7 @@ use crate::vec::Vec;
 // repr(align(2)) (forcing alignment to at least 2) is required because usize
 // has 1-byte alignment on AVR.
 #[repr(C, align(2))]
-struct RcInner<T: ?Sized> {
+struct RcInner<#[rustc_assert_variance(covariant)] T: ?Sized> {
     strong: Cell<usize>,
     weak: Cell<usize>,
     value: T,
@@ -302,8 +301,7 @@ fn rc_inner_layout_for_value_layout(layout: Layout) -> Layout {
         .pad_to_align()
 }
 
-/// A single-threaded reference-counting pointer. 'Rc' stands for 'Reference
-/// Counted'.
+/// A single-threaded reference-counting pointer. 'Rc' stands for 'Reference Counted'.
 ///
 /// See the [module-level documentation](./index.html) for more details.
 ///
@@ -321,9 +319,8 @@ fn rc_inner_layout_for_value_layout(layout: Layout) -> Layout {
     label = "this move could be avoided by cloning the original `{Self}`, which is inexpensive",
     note = "consider using `Rc::clone`"
 )]
-
 pub struct Rc<
-    T: ?Sized,
+    #[rustc_assert_variance(covariant)] T: ?Sized,
     // FIXME: When stabilizing this parameter, the `AllocatorNightly`
     // bound on the `From<Box>` impl *must* be weaked to `Allocator`,
     // as `Box` is fundamental!
@@ -654,7 +651,8 @@ impl<T> Rc<T> {
             )?))
         }
     }
-    /// Constructs a new `Pin<Rc<T>>`. If `T` does not implement `Unpin`, then
+
+    /// Constructs a new `Pin<Rc<T>>`. If `T` does not implement [`Unpin`], then
     /// `value` will be pinned in memory and unable to be moved.
     #[cfg(not(no_global_oom_handling))]
     #[stable(feature = "pin", since = "1.33.0")]
@@ -844,7 +842,7 @@ impl<T, A: Allocator> Rc<T, A> {
     }
 
     /// Constructs a new `Rc<T>` in the provided allocator, returning an error if the allocation
-    /// fails
+    /// fails.
     ///
     /// # Examples
     ///
@@ -872,7 +870,7 @@ impl<T, A: Allocator> Rc<T, A> {
     }
 
     /// Constructs a new `Rc` with uninitialized contents, in the provided allocator, returning an
-    /// error if the allocation fails
+    /// error if the allocation fails.
     ///
     /// # Examples
     ///
@@ -913,7 +911,7 @@ impl<T, A: Allocator> Rc<T, A> {
 
     /// Constructs a new `Rc` with uninitialized contents, with the memory
     /// being filled with `0` bytes, in the provided allocator, returning an error if the allocation
-    /// fails
+    /// fails.
     ///
     /// See [`MaybeUninit::zeroed`][zeroed] for examples of correct and
     /// incorrect usage of this method.
@@ -950,7 +948,7 @@ impl<T, A: Allocator> Rc<T, A> {
         }
     }
 
-    /// Constructs a new `Pin<Rc<T>>` in the provided allocator. If `T` does not implement `Unpin`, then
+    /// Constructs a new `Pin<Rc<T>>` in the provided allocator. If `T` does not implement [`Unpin`], then
     /// `value` will be pinned in memory and unable to be moved.
     #[cfg(not(no_global_oom_handling))]
     #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
@@ -988,9 +986,10 @@ impl<T, A: Allocator> Rc<T, A> {
         if Rc::strong_count(&this) == 1 {
             let this = ManuallyDrop::new(this);
 
-            // ignore-tidy-undocumented-unsafe
+            // SAFETY: `this` is ManuallyDrop so the value will not be double-dropped.
             let val: T = unsafe { ptr::read(&**this) }; // copy the contained object
-            // ignore-tidy-undocumented-unsafe
+
+            // SAFETY: `this` is ManuallyDrop so the allocator will not be double-dropped.
             let alloc: A = unsafe { ptr::read(&this.alloc) }; // copy the allocator
 
             // Indicate to Weaks that they can't be promoted by decrementing
@@ -1568,7 +1567,7 @@ impl<T: ?Sized> Rc<T> {
     /// ```
     #[must_use = "losing the pointer will leak memory"]
     #[stable(feature = "rc_raw", since = "1.17.0")]
-    #[rustc_never_returns_null_ptr]
+    #[lint::never_returns_null_ptr]
     pub fn into_raw(this: Self) -> *const T {
         let this = ManuallyDrop::new(this);
         Self::as_ptr(&*this)
@@ -1750,7 +1749,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// assert_eq!(unsafe { *x_ptr }, 0);
     /// ```
     #[stable(feature = "weak_into_raw", since = "1.45.0")]
-    #[rustc_never_returns_null_ptr]
+    #[lint::never_returns_null_ptr]
     pub fn as_ptr(this: &Self) -> *const T {
         let ptr: *mut RcInner<T> = NonNull::as_ptr(this.ptr);
 
@@ -1956,7 +1955,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     ///
     /// # Safety
     ///
-    /// The pointer must have been obtained through `Rc::into_raw`and must satisfy the
+    /// The pointer must have been obtained through `Rc::into_raw` and must satisfy the
     /// same layout requirements specified in [`Rc::from_raw_in`][from_raw_in].
     /// The associated `Rc` instance must be valid (i.e. the strong count must be at
     /// least 1) when invoking this method, and `ptr` must point to a block of memory
@@ -1997,8 +1996,12 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// Returns `true` if there are no other `Rc` or [`Weak`] pointers to the same allocation;
     /// returns `false` otherwise.
     ///
-    /// If this function returns `true`, it is safe to call [`get_mut_unchecked`]
-    /// immediately afterward.
+    /// If this function returns `true`, then it is guaranteed to be safe to call
+    /// [`get_mut_unchecked`] on this `Rc`, as long as no clones occur in between.
+    ///
+    /// The result can become stale if the `Rc` is cloned or downgraded between
+    /// the check and its use. Make sure no new `Rc` or `Weak` pointers are created
+    /// in between.
     ///
     /// # Examples
     ///
@@ -2024,7 +2027,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// This function will always return the same value as `Rc::get_mut(rc).is_some()`. However,
     /// unlike that operation it does not produce any mutable references to the underlying data,
     /// meaning no pointers to the data inside the `Rc` are invalidated by the call. Thus, the
-    /// following code is valid, even though it would be UB if it used `Rc::get_mut`:
+    /// following code is valid:
     ///
     /// ```
     /// #![feature(arc_is_unique)]
@@ -2036,6 +2039,12 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// assert!(Rc::is_unique(&rc));
     /// assert_eq!(unsafe { *pointer }, 5);
     /// ```
+    ///
+    /// The following changes would make the example unsound:
+    ///
+    /// - Using `Rc::get_mut` to create a mutable reference while also accessing the value
+    ///   through `pointer`.
+    /// - Dropping `rc` before dereferencing `pointer`, leaving it dangling.
     ///
     /// [`get_mut_unchecked`]: Self::get_mut_unchecked
     #[inline]
@@ -2138,16 +2147,14 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     #[inline]
     #[unstable(feature = "get_mut_unchecked", issue = "63292")]
     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
-        // We are careful to *not* create a reference covering the "count" fields, as
-        // this would conflict with accesses to the reference counts (e.g. by `Weak`).
-        // ignore-tidy-undocumented-unsafe
+        // SAFETY: We are careful to *not* create a reference covering the "count" fields,
+        // as this would conflict with accesses to the reference counts (e.g. by `Weak`).
+        // Otherwise, exclusivity is upheld by the caller.
         unsafe { &mut (*this.ptr.as_ptr()).value }
     }
 
-    #[inline]
-    #[stable(feature = "ptr_eq", since = "1.17.0")]
     /// Returns `true` if the two `Rc`s point to the same allocation in a vein similar to
-    /// [`ptr::eq`]. This function ignores the metadata of  `dyn Trait` pointers.
+    /// [`ptr::addr_eq`]. This function ignores the metadata of wide pointers.
     ///
     /// # Examples
     ///
@@ -2161,6 +2168,8 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
     /// assert!(Rc::ptr_eq(&five, &same_five));
     /// assert!(!Rc::ptr_eq(&five, &other_five));
     /// ```
+    #[inline]
+    #[stable(feature = "ptr_eq", since = "1.17.0")]
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         ptr::addr_eq(this.ptr.as_ptr(), other.ptr.as_ptr())
     }
@@ -2268,8 +2277,8 @@ impl<T: ?Sized + CloneToUninit, A: AllocatorClone> Rc<T, A> {
 }
 
 impl<T: Clone, A: Allocator> Rc<T, A> {
-    /// If we have the only reference to `T` then unwrap it. Otherwise, clone `T` and return the
-    /// clone.
+    /// If this is the only reference to `T`, then unwrap and return it.
+    /// Otherwise, clone `T` and return the clone.
     ///
     /// Assuming `rc_t` is of type `Rc<T>`, this function is functionally equivalent to
     /// `(*rc_t).clone()`, but will avoid cloning the inner value where possible.
@@ -2424,7 +2433,7 @@ impl<T: ?Sized> Rc<T> {
 }
 
 impl<T: ?Sized, A: Allocator> Rc<T, A> {
-    /// Allocates an `RcInner<T>` with sufficient space for an unsized inner value
+    /// Allocates an `RcInner<T>` with sufficient space for an unsized inner value.
     #[cfg(not(no_global_oom_handling))]
     unsafe fn allocate_for_ptr_in(ptr: *const T, alloc: &A) -> *mut RcInner<T> {
         // Allocate for the `RcInner<T>` using the given value.
@@ -2476,10 +2485,10 @@ impl<T> Rc<[T]> {
         }
     }
 
-    /// Copy elements from slice into newly allocated `Rc<[T]>`
+    /// Copies elements from a slice into a newly allocated `Rc<[T]>`.
     ///
-    /// Unsafe because the caller must either take ownership, bind `T: Copy` or
-    /// bind `T: TrivialClone`.
+    /// # Safety
+    /// The caller must either take ownership, bind `T: Copy` or bind `T: TrivialClone`.
     #[cfg(not(no_global_oom_handling))]
     unsafe fn copy_from_slice(v: &[T]) -> Rc<[T]> {
         // ignore-tidy-undocumented-unsafe
@@ -2492,7 +2501,8 @@ impl<T> Rc<[T]> {
 
     /// Constructs an `Rc<[T]>` from an iterator known to be of a certain size.
     ///
-    /// Behavior is undefined should the size be wrong.
+    /// # Safety
+    /// Undefined Behavior if the specified size is wrong.
     #[cfg(not(no_global_oom_handling))]
     unsafe fn from_iter_exact(iter: impl Iterator<Item = T>, len: usize) -> Rc<[T]> {
         // Panic guard while cloning T elements.
@@ -2558,8 +2568,8 @@ impl<T, A: Allocator> Rc<[T], A> {
     }
 }
 
-#[cfg(not(no_global_oom_handling))]
 /// Specialization trait used for `From<&[T]>`.
+#[cfg(not(no_global_oom_handling))]
 trait RcFromSlice<T> {
     fn from_slice(slice: &[T]) -> Self;
 }
@@ -2646,10 +2656,10 @@ unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Rc<T, A> {
     /// ```
     #[inline]
     fn drop(&mut self) {
-        // ignore-tidy-undocumented-unsafe
-        unsafe {
-            self.inner().dec_strong();
-            if self.inner().strong() == 0 {
+        self.inner().dec_strong();
+        if self.inner().strong() == 0 {
+            // SAFETY: `self` is not accessed after this call.
+            unsafe {
                 self.drop_slow();
             }
         }
@@ -2674,11 +2684,9 @@ impl<T: ?Sized, A: AllocatorClone> Clone for Rc<T, A> {
     /// ```
     #[inline]
     fn clone(&self) -> Self {
-        // ignore-tidy-undocumented-unsafe
-        unsafe {
-            self.inner().inc_strong();
-            Self::from_inner_in(self.ptr, self.alloc.clone())
-        }
+        self.inner().inc_strong();
+        // SAFETY: `ptr` comes from `self.ptr`.
+        unsafe { Self::from_inner_in(self.ptr, self.alloc.clone()) }
     }
 }
 
@@ -2691,7 +2699,7 @@ impl<T: ?Sized, A: AllocatorClone> Share for Rc<T, A> {}
 #[cfg(not(no_global_oom_handling))]
 #[stable(feature = "rust1", since = "1.0.0")]
 impl<T: Default> Default for Rc<T> {
-    /// Creates a new `Rc<T>`, with the `Default` value for `T`.
+    /// Creates a new `Rc<T>` with the `Default` value for `T`.
     ///
     /// # Examples
     ///
@@ -2732,7 +2740,7 @@ impl Default for Rc<str> {
 impl<T> Default for Rc<[T]> {
     /// Creates an empty `[T]` inside an `Rc`.
     ///
-    /// This may or may not share an allocation with other Rcs on the same thread.
+    /// This may or may not share an allocation with other `Rc`s on the same thread.
     #[inline]
     fn default() -> Self {
         let arr: [T; 0] = [];
@@ -2997,13 +3005,13 @@ impl<T: ?Sized, A: Allocator> fmt::Pointer for Rc<T, A> {
 #[cfg(not(no_global_oom_handling))]
 #[stable(feature = "from_for_ptrs", since = "1.6.0")]
 impl<T> From<T> for Rc<T> {
-    /// Converts a generic type `T` into an `Rc<T>`
+    /// Converts a generic type `T` into an `Rc<T>`.
     ///
     /// The conversion allocates on the heap and moves `t`
     /// from the stack into it.
     ///
     /// # Example
-    /// ```rust
+    /// ```
     /// # use std::rc::Rc;
     /// let x = 5;
     /// let rc = Rc::new(5);
@@ -3137,7 +3145,7 @@ impl From<String> for Rc<str> {
 #[cfg(not(no_global_oom_handling))]
 #[stable(feature = "shared_from_slice", since = "1.21.0")]
 impl<T: ?Sized, A: AllocatorNightly> From<Box<T, A>> for Rc<T, A> {
-    /// Move a boxed object to a new, reference counted, allocation.
+    /// Moves a boxed object to a new reference counted allocation.
     ///
     /// # Example
     ///
@@ -3407,6 +3415,7 @@ impl<T> Weak<T> {
 impl<T, A: Allocator> Weak<T, A> {
     /// Constructs a new `Weak<T>`, without allocating any memory, technically in the provided
     /// allocator.
+    ///
     /// Calling [`upgrade`] on the return value always gives [`None`].
     ///
     /// [`upgrade`]: Weak::upgrade
@@ -3767,9 +3776,10 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
         }
     }
 
-    /// Returns `true` if the two `Weak`s point to the same allocation similar to [`ptr::eq`], or if
-    /// both don't point to any allocation (because they were created with `Weak::new()`). However,
-    /// this function ignores the metadata of  `dyn Trait` pointers.
+    /// Returns `true` if the two `Weak`s point to the same allocation similar to [`ptr::addr_eq`], or if
+    /// both don't point to any allocation (because they were created with `Weak::new()`).
+    ///
+    /// However, this function ignores the metadata of wide pointers.
     ///
     /// # Notes
     ///
@@ -4545,11 +4555,11 @@ impl<T, A: Allocator> UniqueRc<T, A> {
 impl<T: ?Sized, A: Allocator> UniqueRc<T, A> {
     #[cfg(not(no_global_oom_handling))]
     unsafe fn from_raw_with_allocator(ptr: *const T, alloc: A) -> Self {
-        // SAFETY: Upheld by caller
+        // SAFETY: Upheld by caller.
         let offset = unsafe { data_offset(ptr) };
 
         // Reverse the offset to find the original RcInner.
-        // SAFETY: As above.
+        // SAFETY: Upheld by caller.
         let rc_ptr = unsafe { ptr.byte_sub(offset) as *mut RcInner<T> };
 
         Self {
@@ -4763,7 +4773,7 @@ impl<T: ?Sized, A: Allocator> UniqueRcUninit<T, A> {
         unsafe { self.ptr.as_ptr().byte_add(offset) as *mut T }
     }
 
-    /// Upgrade this into a normal [`Rc`].
+    /// Upgrades this into a normal [`Rc`].
     ///
     /// # Safety
     ///
@@ -4844,6 +4854,8 @@ unsafe impl<T: ?Sized + Allocator, A: Allocator> Allocator for Rc<T, A> {
         unsafe { (**self).shrink(ptr, old_layout, new_layout) }
     }
 }
+
+/// This trait impl is unstable and only usable on nightly with `feature(allocator_ext)`.
 #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
 #[unstable_feature_bound(allocator_ext)]
 impl<T: ?Sized + Allocator, A: Allocator> AllocatorNightly for Rc<T, A> {}

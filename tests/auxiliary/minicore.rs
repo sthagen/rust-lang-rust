@@ -22,12 +22,14 @@
     no_core,
     intrinsics,
     lang_items,
+    adt_const_params,
     auto_traits,
+    forced_keywords,
     freeze_impls,
     negative_impls,
-    pattern_types,
     rustc_attrs,
     decl_macro,
+    allow_internal_unstable,
     f16,
     f16b,
     cfg_target_has_reliable_f16b,
@@ -35,7 +37,8 @@
     repr_simd,
     transparent_unions,
     asm_experimental_arch,
-    unboxed_closures
+    unboxed_closures,
+    cfg_c_types
 )]
 #![allow(unused, improper_ctypes_definitions, internal_features, non_camel_case_types)]
 #![no_std]
@@ -131,6 +134,32 @@ pub mod arch {
 
         impl crate::Copy for ppcf128 {}
     }
+
+    #[cfg(target_arch = "x86")]
+    pub mod x86 {
+        // Public in minicore for testing purposes.
+        #[lang = "x87_f80_raw"]
+        pub struct x87_f80_raw {}
+
+        #[lang = "x87_f80"]
+        pub struct x87_f80(x87_f80_raw);
+
+        impl crate::Copy for x87_f80_raw {}
+        impl crate::Copy for x87_f80 {}
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub mod x86_64 {
+        // Public in minicore for testing purposes.
+        #[lang = "x87_f80_raw"]
+        pub struct x87_f80_raw {}
+
+        #[lang = "x87_f80"]
+        pub struct x87_f80(x87_f80_raw);
+
+        impl crate::Copy for x87_f80_raw {}
+        impl crate::Copy for x87_f80 {}
+    }
 }
 
 #[lang = "phantom_data"]
@@ -175,6 +204,7 @@ impl<T> MaybeUninit<T> {
     }
 }
 
+#[lang = "non_null"]
 #[repr(transparent)]
 #[rustc_nonnull_optimization_guaranteed]
 pub struct NonNull<T: ?Sized> {
@@ -381,6 +411,33 @@ trait Drop {
 #[rustc_intrinsic]
 pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize);
 
+pub enum AtomicOrdering {
+    Relaxed = 0,
+    Release = 1,
+    Acquire = 2,
+    AcqRel = 3,
+    SeqCst = 4,
+}
+
+impl ConstParamTy_ for AtomicOrdering {}
+
+pub mod atomic {
+    use super::{AtomicOrdering, Copy};
+
+    #[rustc_nounwind]
+    #[rustc_intrinsic]
+    pub const unsafe fn atomic_load<T: Copy, const ORD: AtomicOrdering, const VOLATILE: bool>(
+        src: *const T,
+    ) -> T;
+
+    #[rustc_nounwind]
+    #[rustc_intrinsic]
+    pub const unsafe fn atomic_store<T: Copy, const ORD: AtomicOrdering, const VOLATILE: bool>(
+        dst: *mut T,
+        val: T,
+    );
+}
+
 pub mod mem {
     #[rustc_nounwind]
     #[rustc_intrinsic]
@@ -468,12 +525,9 @@ pub enum c_void {
     __variant2,
 }
 
-#[rustc_builtin_macro(pattern_type)]
-#[macro_export]
-macro_rules! pattern_type {
-    ($($arg:tt)*) => {
-        /* compiler built-in */
-    };
+#[allow_internal_unstable(internal_syntax)]
+pub macro pattern_type($($arg:tt)*) {
+    k#pattern_type($($arg)*)
 }
 
 #[lang = "Ordering"]
@@ -489,6 +543,21 @@ impl Copy for Ordering {}
 #[lang = "const_param_ty"]
 #[diagnostic::on_unimplemented(message = "`{Self}` can't be used as a const parameter type")]
 pub trait ConstParamTy_ {}
+
+impl ConstParamTy_ for usize {}
+impl ConstParamTy_ for u8 {}
+impl ConstParamTy_ for u16 {}
+impl ConstParamTy_ for u32 {}
+impl ConstParamTy_ for u64 {}
+impl ConstParamTy_ for u128 {}
+impl ConstParamTy_ for isize {}
+impl ConstParamTy_ for i8 {}
+impl ConstParamTy_ for i16 {}
+impl ConstParamTy_ for i32 {}
+impl ConstParamTy_ for i64 {}
+impl ConstParamTy_ for i128 {}
+impl ConstParamTy_ for bool {}
+impl ConstParamTy_ for char {}
 
 pub enum SimdAlign {
     // These values must match the compiler's `SimdAlign` defined in
@@ -558,6 +627,16 @@ pub mod simd {
 
 pub mod ffi {
     use super::*;
+
+    pub type c_int = crate::cfg_select! {
+        target_c_int = "i16" => i16,
+        target_c_int = "i32" => i32,
+    };
+
+    pub type c_uint = crate::cfg_select! {
+        target_c_int = "i16" => u16,
+        target_c_int = "i32" => u32,
+    };
 
     #[repr(transparent)]
     #[lang = "va_list"]

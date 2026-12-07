@@ -15,8 +15,8 @@ use rustc_hir::{self as hir, CoroutineDesugaring, CoroutineKind};
 use rustc_infer::traits::{Obligation, PolyTraitObligation, PredicateObligation, SelectionError};
 use rustc_middle::ty::fast_reject::DeepRejectCtxt;
 use rustc_middle::ty::{
-    self, ExistentialPredicate, FieldInfo, SizedTraitKind, TraitRef, Ty, TypeVisitableExt,
-    elaborate,
+    self, CallerBoundsIterator, ExistentialPredicate, FieldInfo, IncludeSizedImplicitBounds,
+    SizedTraitKind, TraitRef, Ty, TypeVisitableExt, elaborate,
 };
 use rustc_span::{DUMMY_SP, bug, span_bug};
 use tracing::{debug, instrument, trace};
@@ -126,6 +126,12 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 Some(LangItem::FnPtrTrait) => {
                     self.assemble_candidates_for_fn_ptr_trait(obligation, &mut candidates);
                 }
+                Some(LangItem::FnAddrTrait) => {
+                    self.assemble_candidates_for_fn_addr_trait(obligation, &mut candidates);
+                }
+                Some(LangItem::FnStaticTrait) => {
+                    self.assemble_candidates_for_fn_static_trait(obligation, &mut candidates);
+                }
                 Some(LangItem::BikeshedGuaranteedNoDrop) => {
                     self.assemble_candidates_for_bikeshed_guaranteed_no_drop_trait(
                         obligation,
@@ -228,17 +234,11 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     }
 
                     selcx.infcx.probe(|_| {
-                        let bound = util::lazily_elaborate_sizedness_candidate(
-                            selcx.infcx,
-                            obligation,
-                            bound,
-                        );
-
                         // We checked the polarity already
                         match selcx.match_normalize_trait_ref(
                             obligation,
                             placeholder_trait_predicate.trait_ref,
-                            bound.map_bound(|pred| pred.trait_ref),
+                            ty::Unnormalized::new_wip(bound.map_bound(|pred| pred.trait_ref)),
                         ) {
                             Ok(None) => {
                                 candidates
@@ -280,17 +280,15 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             .obligation
             .param_env
             .caller_bounds()
-            .filter_map(|c| c.as_trait_clause())
+            .trait_clauses(self.tcx())
             // Micro-optimization: filter out predicates with different polarities.
-            .filter(|p| p.polarity() == stack.obligation.predicate.polarity());
+            .with_polarity(stack.obligation.predicate.polarity())
+            .iter();
 
         let drcx = DeepRejectCtxt::relate_rigid_rigid(self.tcx());
         let obligation_args = stack.obligation.predicate.skip_binder().trait_ref.args;
         // Keep only those bounds which may apply, and propagate overflow if it occurs.
         for bound in bounds {
-            let bound =
-                util::lazily_elaborate_sizedness_candidate(self.infcx, stack.obligation, bound);
-
             // Micro-optimization: filter out predicates relating to different traits.
             if bound.def_id() != stack.obligation.predicate.def_id() {
                 continue;
@@ -715,6 +713,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 // FIXME: Function definitions could actually implement `FnPtr` by
                 // casting the ZST function def to a function pointer.
                 ty::FnDef(_, _) => return true,
+
+                // FIXME(scrabsha)
+                ty::View(..) => unimplemented!(),
             }
 
             // Generic params can implement `FnPtr` if the predicate
@@ -782,7 +783,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
                     // Backward compatibility for default auto traits.
                     // Test: ui/traits/default_auto_traits/extern-types.rs
-                    if self.tcx().is_default_trait(def_id) {
+                    if self.tcx().is_implicit_trait(def_id, IncludeSizedImplicitBounds::No) {
                         check_impls()
                     }
                 }
@@ -903,6 +904,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 ty::Error(_) => {
                     candidates.vec.push(AutoImplCandidate);
                 }
+
+                // FIXME(scrabsha)
+                ty::View(..) => unimplemented!(),
             }
         }
     }
@@ -1061,7 +1065,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                             if upcast_trait_ref.def_id() == target_trait_did
                                 && let Ok(nested) = self.match_upcast_principal(
                                     obligation,
-                                    ty::Unnormalized::new_wip(upcast_trait_ref),
+                                    upcast_trait_ref,
                                     a_data,
                                     b_data,
                                     a_region,
@@ -1241,6 +1245,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             ty::Infer(ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 bug!("asked to assemble builtin bounds of unexpected type: {:?}", self_ty);
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1298,7 +1305,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             },
 
             // Not `MetaSized` or `Sized`.
-            ty::Foreign(..) => {}
+            ty::Foreign(..) | ty::View(..) => {}
 
             ty::Alias(..) | ty::Param(_) | ty::Placeholder(..) => {}
 
@@ -1364,6 +1371,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             | ty::Error(_)
             | ty::Infer(_)
             | ty::Placeholder(_) => {}
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1412,6 +1422,91 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             ty::Infer(ty::InferTy::TyVar(_) | ty::InferTy::FreshTy(_)) => {
                 candidates.ambiguous = true;
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
+        }
+    }
+
+    fn assemble_candidates_for_fn_addr_trait(
+        &mut self,
+        obligation: &PolyTraitObligation<'tcx>,
+        candidates: &mut SelectionCandidateSet<'tcx>,
+    ) {
+        let self_ty = self.infcx.deeply_resolve_ignoring_regions(obligation.self_ty());
+
+        match *self_ty.skip_binder().kind() {
+            ty::FnDef(_, _) | ty::FnPtr(_, _) => candidates.vec.push(BuiltinCandidate),
+            ty::Closure(_, args) => {
+                let resolved_upvars =
+                    self.infcx.shallow_resolve(args.as_closure().tupled_upvars_ty());
+                if resolved_upvars.is_unit() {
+                    candidates.vec.push(BuiltinCandidate);
+                } else if resolved_upvars.is_ty_var() {
+                    candidates.ambiguous = true
+                }
+            }
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Adt(..)
+            | ty::Foreign(..)
+            | ty::Str
+            | ty::Array(..)
+            | ty::Pat(..)
+            | ty::Slice(_)
+            | ty::RawPtr(_, _)
+            | ty::Ref(..)
+            | ty::Placeholder(..)
+            | ty::Dynamic(..)
+            | ty::CoroutineClosure(..)
+            | ty::Coroutine(..)
+            | ty::CoroutineWitness(..)
+            | ty::UnsafeBinder(_)
+            | ty::Never
+            | ty::Tuple(..)
+            | ty::Alias(..)
+            | ty::Param(..)
+            | ty::Bound(..)
+            | ty::View(..)
+            | ty::Error(_)
+            | ty::Infer(
+                ty::InferTy::IntVar(_)
+                | ty::InferTy::FloatVar(_)
+                | ty::InferTy::FreshIntTy(_)
+                | ty::InferTy::FreshFloatTy(_),
+            ) => {}
+
+            ty::Infer(ty::InferTy::TyVar(_) | ty::InferTy::FreshTy(_)) => {
+                candidates.ambiguous = true;
+            }
+        }
+    }
+
+    fn assemble_candidates_for_fn_static_trait(
+        &mut self,
+        obligation: &PolyTraitObligation<'tcx>,
+        candidates: &mut SelectionCandidateSet<'tcx>,
+    ) {
+        let self_ty = self.infcx.deeply_resolve_ignoring_regions(obligation.self_ty());
+
+        match *self_ty.skip_binder().kind() {
+            ty::FnDef(_, _) => candidates.vec.push(BuiltinCandidate),
+            ty::Closure(_, args) => {
+                let resolved_upvars =
+                    self.infcx.shallow_resolve(args.as_closure().tupled_upvars_ty());
+                if resolved_upvars.is_unit() {
+                    candidates.vec.push(BuiltinCandidate);
+                } else if resolved_upvars.is_ty_var() {
+                    candidates.ambiguous = true
+                }
+            }
+            ty::Infer(ty::InferTy::TyVar(_) | ty::InferTy::FreshTy(_)) => {
+                candidates.ambiguous = true;
+            }
+            _ => {}
         }
     }
 
@@ -1456,6 +1551,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             ty::Infer(ty::TyVar(_) | ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 candidates.ambiguous = true;
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -1497,7 +1595,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         // encountering query cycles instead.
         if let ty::Adt(def, args) = obligation.predicate.self_ty().skip_binder().kind()
             && let Some(FieldInfo { base, ty, .. }) =
-                def.field_representing_type_info(self.tcx(), args)
+                def.field_representing_type_info(self.tcx(), *args)
             // NOTE: these bounds have to be kept in sync with the definition of the `Field` trait
             // in `library/core/src/field.rs` as well as the new trait solver `fn
             // consider_builtin_field_candidate` in

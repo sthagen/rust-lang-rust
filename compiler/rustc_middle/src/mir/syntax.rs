@@ -20,7 +20,7 @@ use thin_vec::ThinVec;
 use super::{BasicBlock, Const, Local, UserTypeProjection};
 use crate::mir::coverage::CoverageKind;
 use crate::ty::adjustment::PointerCoercion;
-use crate::ty::{self, GenericArgsRef, List, Region, Ty, UserTypeAnnotationIndex};
+use crate::ty::{self, GenericArgs, List, Region, Ty, UserTypeAnnotationIndex};
 
 /// Represents the "flavors" of MIR.
 ///
@@ -127,7 +127,6 @@ pub enum RuntimePhase {
     /// disallowed:
     /// * [`TerminatorKind::Yield`]
     /// * [`TerminatorKind::CoroutineDrop`]
-    /// * [`Rvalue::Aggregate`] for any `AggregateKind` except `Array`
     /// * [`Rvalue::CopyForDeref`]
     /// * [`PlaceElem::OpaqueCast`]
     /// * [`LocalInfo::DerefTemp`](super::LocalInfo::DerefTemp)
@@ -487,7 +486,8 @@ pub enum NonDivergingIntrinsic<'tcx> {
 
 /// Describes whether this operand use performs a retag.
 #[derive(Copy, Clone, TyEncodable, TyDecodable, Debug, PartialEq, Eq, StableHash)]
-#[rustc_pass_by_value]
+#[cfg_attr(bootstrap, rustc_pass_by_value)]
+#[cfg_attr(not(bootstrap), lint::pass_by_value)]
 pub enum WithRetag {
     Yes,
     No,
@@ -948,6 +948,9 @@ pub enum TerminatorKind<'tcx> {
         template: &'tcx [InlineAsmTemplatePiece],
 
         /// The operands for the inline assembly, as `Operand`s or `Place`s.
+        ///
+        /// For the purposes of MIR analyzes, `out` and `inout` operands are only considered
+        /// written-to when execution continues with `targets`.
         operands: Box<[InlineAsmOperand<'tcx>]>,
 
         /// Miscellaneous options for the inline assembly.
@@ -1169,6 +1172,15 @@ pub struct Place<'tcx> {
     pub projection: &'tcx List<PlaceElem<'tcx>>,
 }
 
+/// Type constructor for [`ProjectionElem::Wrap`] to wrap a place with.
+/// Currently, only `MaybeDangling` is supported.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(TyEncodable, TyDecodable, StableHash, TypeFoldable, TypeVisitable)]
+pub enum PlaceWrapperTy {
+    /// `T` → `MaybeDangling<T>`
+    MaybeDangling,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[derive(TyEncodable, TyDecodable, StableHash, TypeFoldable, TypeVisitable)]
 pub enum ProjectionElem<V, T> {
@@ -1278,6 +1290,10 @@ pub enum ProjectionElem<V, T> {
     ///
     /// [PR]: https://github.com/rust-lang/rust/pull/159103
     PhantomDeref,
+
+    /// Wraps the type of the place with the specified wrapper.
+    /// Currently disallowed in analysis MIR, though this may be relaxed in the future.
+    Wrap(PlaceWrapperTy),
 }
 
 /// Alias for projections as they appear in places, where the base is a place
@@ -1449,9 +1465,6 @@ pub enum Rvalue<'tcx> {
     /// This is needed because dataflow analysis needs to distinguish
     /// `dest = Foo { x: ..., y: ... }` from `dest.x = ...; dest.y = ...;` in the case that `Foo`
     /// has a destructor.
-    ///
-    /// Disallowed after deaggregation for all aggregate kinds except `Array` and `Coroutine`. After
-    /// coroutine lowering, `Coroutine` aggregate kinds are disallowed too.
     Aggregate(Box<AggregateKind<'tcx>>, IndexVec<FieldIdx, Operand<'tcx>>),
 
     /// A CopyForDeref is equivalent to a read from a place at the
@@ -1563,11 +1576,11 @@ pub enum AggregateKind<'tcx> {
     /// active field number and is present only for union expressions
     /// -- e.g., for a union expression `SomeUnion { c: .. }`, the
     /// active field index would identity the field `c`
-    Adt(DefId, VariantIdx, GenericArgsRef<'tcx>, Option<UserTypeAnnotationIndex>, Option<FieldIdx>),
+    Adt(DefId, VariantIdx, GenericArgs<'tcx>, Option<UserTypeAnnotationIndex>, Option<FieldIdx>),
 
-    Closure(DefId, GenericArgsRef<'tcx>),
-    Coroutine(DefId, GenericArgsRef<'tcx>),
-    CoroutineClosure(DefId, GenericArgsRef<'tcx>),
+    Closure(DefId, GenericArgs<'tcx>),
+    Coroutine(DefId, GenericArgs<'tcx>),
+    CoroutineClosure(DefId, GenericArgs<'tcx>),
 
     /// Construct a raw pointer from the data pointer and metadata.
     ///

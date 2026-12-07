@@ -16,12 +16,12 @@ use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, Spanned, Symbol, bug, span_bug
 use rustc_structures::Limit;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, X86Abi};
+use rustc_type_ir::Const;
 use tracing::debug;
 
 use crate::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use crate::query::TyCtxtAt;
 use crate::traits::ObligationCause;
-use crate::ty::consts::ConstExt;
 use crate::ty::normalize_erasing_regions::NormalizationError;
 use crate::ty::{self, CoroutineArgsExt, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 
@@ -104,7 +104,7 @@ impl abi::Integer {
             let fit = if ity.is_signed() { signed_fit } else { unsigned_fit };
             if discr < fit {
                 bug!(
-                    "Integer::repr_discr: `#[repr]` hint too small for \
+                    "Integer::discr_range_of_repr: `#[repr]` hint too small for \
                       discriminant range of enum `{}`",
                     ty
                 )
@@ -141,15 +141,20 @@ impl abi::Float {
             F16B => Ty::new_adt(
                 tcx,
                 tcx.adt_def(tcx.require_lang_item(LangItem::F16B, DUMMY_SP)),
-                ty::List::empty(),
+                ty::GenericArgs::empty(),
             ),
             F32 => tcx.types.f32,
             F64 => tcx.types.f64,
+            X87F80 => Ty::new_adt(
+                tcx,
+                tcx.adt_def(tcx.require_lang_item(LangItem::X87F80Raw, DUMMY_SP)),
+                ty::GenericArgs::empty(),
+            ),
             F128 => tcx.types.f128,
             PpcF128 => Ty::new_adt(
                 tcx,
                 tcx.adt_def(tcx.require_lang_item(LangItem::PpcF128, DUMMY_SP)),
-                ty::List::empty(),
+                ty::GenericArgs::empty(),
             ),
         }
     }
@@ -170,6 +175,7 @@ impl Primitive {
     #[inline]
     fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
+            Primitive::Bool => tcx.types.u8,
             Primitive::Int(i, signed) => i.to_ty(tcx, signed),
             Primitive::Float(f) => f.to_ty(tcx),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
@@ -182,6 +188,7 @@ impl Primitive {
     #[inline]
     fn to_int_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
+            Primitive::Bool => tcx.types.u8,
             Primitive::Int(i, signed) => i.to_ty(tcx, signed),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
             Primitive::Pointer(_) => {
@@ -219,7 +226,7 @@ pub enum ValidityRequirement {
 }
 
 impl ValidityRequirement {
-    pub fn from_intrinsic(intrinsic: Symbol) -> Option<Self> {
+    pub fn from_rustc_intrinsic(intrinsic: Symbol) -> Option<Self> {
         match intrinsic {
             sym::assert_inhabited => Some(Self::Inhabited),
             sym::assert_zero_valid => Some(Self::Zero),
@@ -329,11 +336,20 @@ impl<'tcx> LayoutCx<'tcx> {
 /// While this is conservative, (aside from constant sizes, only pointers,
 /// newtypes thereof and null pointer optimized enums are allowed), it is
 /// enough to statically check common use cases of transmute.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub enum SizeSkeleton<'tcx> {
     /// Any statically computable Layout.
     /// Alignment can be `None` if unknown.
     Known(Size, Option<Align>),
+
+    /// An array with unevaluated const lengths.
+    Array {
+        /// The base size, including the element size and all known array
+        /// lengths accumulated.
+        base: Size,
+        align: Option<Align>,
+        const_lens: Vec<Const<TyCtxt<'tcx>>>,
+    },
 
     /// A potentially-wide pointer.
     Pointer {
@@ -388,7 +404,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
         let err = match tcx.layout_of(typing_env.as_query_input(ty)) {
             Ok(layout) => {
                 if layout.is_sized() {
-                    return Ok(SizeSkeleton::Known(layout.size, Some(layout.align.abi)));
+                    return Ok(SizeSkeleton::Known(layout.size, Some(layout.align)));
                 } else {
                     // Just to be safe, don't claim a known layout for unsized types.
                     return Err(tcx.arena.alloc(LayoutError::Unknown(ty)));
@@ -467,9 +483,25 @@ impl<'tcx> SizeSkeleton<'tcx> {
                                 .checked_mul(c)
                                 .ok_or_else(|| &*tcx.arena.alloc(LayoutError::SizeOverflow(ty)))?;
                             // Alignment is unchanged by arrays.
-                            return Ok(SizeSkeleton::Known(Size::from_bytes(size), a));
+                            Ok(SizeSkeleton::Known(Size::from_bytes(size), a))
+                        } else if s.bytes() == 0 {
+                            Ok(SizeSkeleton::Known(s, a))
+                        } else {
+                            Ok(SizeSkeleton::Array { base: s, align: a, const_lens: vec![len] })
                         }
-                        Err(err)
+                    }
+                    SizeSkeleton::Array { mut base, align, mut const_lens } => {
+                        match len_eval {
+                            Some(c) => {
+                                base = Size::from_bytes(base.bytes().checked_mul(c).ok_or_else(
+                                    || &*tcx.arena.alloc(LayoutError::SizeOverflow(ty)),
+                                )?);
+                            }
+                            None => {
+                                const_lens.push(len);
+                            }
+                        }
+                        Ok(SizeSkeleton::Array { base, align, const_lens })
                     }
                     SizeSkeleton::Pointer { .. } => Err(err),
                 }
@@ -533,6 +565,9 @@ impl<'tcx> SizeSkeleton<'tcx> {
                                     return Err(err);
                                 }
                             }
+                            SizeSkeleton::Array { .. } => {
+                                return Err(err);
+                            }
                             SizeSkeleton::Pointer { .. } => {
                                 if ptr.is_some() {
                                     return Err(err);
@@ -586,7 +621,8 @@ impl<'tcx> SizeSkeleton<'tcx> {
                     // But in the case of `!null` patterns we need to note that in the
                     // raw pointer.
                     ty::PatternKind::NotNull => match base? {
-                        SizeSkeleton::Known(..) => base,
+                        known @ SizeSkeleton::Known(..) => Ok(known),
+                        array @ SizeSkeleton::Array { .. } => Ok(array),
                         SizeSkeleton::Pointer { non_zero: _, tail } => {
                             Ok(SizeSkeleton::Pointer { non_zero: true, tail })
                         }
@@ -598,12 +634,16 @@ impl<'tcx> SizeSkeleton<'tcx> {
         }
     }
 
-    pub fn same_size(self, other: SizeSkeleton<'tcx>) -> bool {
+    pub fn same_size(&self, other: &SizeSkeleton<'tcx>) -> bool {
         match (self, other) {
             (SizeSkeleton::Known(a, _), SizeSkeleton::Known(b, _)) => a == b,
             (SizeSkeleton::Pointer { tail: a, .. }, SizeSkeleton::Pointer { tail: b, .. }) => {
                 a == b
             }
+            (
+                SizeSkeleton::Array { base: a, const_lens: al, .. },
+                SizeSkeleton::Array { base: b, const_lens: bl, .. },
+            ) => a == b && al == bl,
             _ => false,
         }
     }
@@ -832,7 +872,7 @@ where
                     ty::Adt(def, _) => def.variant(variant_index).fields.len(),
                     _ => bug!("`ty_and_layout_for_variant` on unexpected type {}", this.ty),
                 };
-                tcx.mk_layout(LayoutData::uninhabited_variant(cx, variant_index, fields))
+                tcx.mk_layout(LayoutData::uninhabited_variant(variant_index, fields))
             }
 
             Variants::Multiple { .. } => {
@@ -1011,6 +1051,8 @@ where
                     match this.variants {
                         Variants::Single { index } => {
                             let field = &def.variant(index).fields[FieldIdx::from_usize(i)];
+                            // Below we call `layout_of` which performs normalization, so we do not
+                            // need it here.
                             TyMaybeWithLayout::Ty(field.ty(tcx, args).skip_norm_wip())
                         }
                         Variants::Empty => panic!("there is no field in Variants::Empty types"),
@@ -1029,6 +1071,9 @@ where
                 | ty::Param(_)
                 | ty::Infer(_)
                 | ty::Error(_) => bug!("TyAndLayout::field: unexpected type `{}`", this.ty),
+
+                // FIXME(scrabsha)
+                ty::View(..) => unimplemented!(),
             }
         }
 
@@ -1099,7 +1144,7 @@ where
                         }
                     };
 
-                    PointeeInfo { safe: Some(kind), size, align: layout.align.abi }
+                    PointeeInfo { safe: Some(kind), size, align: layout.align }
                 })
             }
 
@@ -1117,7 +1162,7 @@ where
                     PointeeInfo {
                         safe: Some(PointerKind::Box { unpin, global: this.ty.is_box_global(tcx) }),
                         size,
-                        align: layout.align.abi,
+                        align: layout.align,
                     }
                 })
             }
@@ -1254,6 +1299,12 @@ where
     fn is_complex_number_lang_item(this: TyAndLayout<'tcx>, cx: &C) -> bool {
         let Some(def) = this.ty.ty_adt_def() else { return false };
         cx.tcx().is_lang_item(def.did(), LangItem::Complex)
+    }
+
+    /// Is this type `core::arch::{x86, x86_64}::x87_f80`?
+    fn is_x87_f80_lang_item(this: TyAndLayout<'tcx>, cx: &C) -> bool {
+        let Some(def) = this.ty.ty_adt_def() else { return false };
+        cx.tcx().is_lang_item(def.did(), LangItem::X87F80)
     }
 
     fn is_scalable_vector(this: TyAndLayout<'tcx>) -> bool {
@@ -1428,6 +1479,7 @@ pub fn codegen_handle_fn_abi_err<'tcx>(
     fn_abi_request: FnAbiRequest<'tcx>,
 ) -> ErrorGuaranteed {
     match err {
+        FnAbiError::Layout(LayoutError::ReferencesError(guar)) => guar,
         FnAbiError::Layout(LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. }) => {
             tcx.dcx().emit_err(Spanned { span, node: err })
         }

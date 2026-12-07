@@ -14,8 +14,9 @@ use rustc_hir::{
     Expr, ExprField, ExprKind, FnDecl, FnRetTy, FnSig, GenericArg, GenericArgs, GenericBound, GenericBounds,
     GenericParam, GenericParamKind, GenericParamSource, Generics, HirId, HirIdMap, InlineAsmOperand, ItemId, ItemKind,
     LetExpr, Lifetime, LifetimeKind, LifetimeParamKind, Node, ParamName, Pat, PatExpr, PatExprKind, PatField, PatKind,
-    Path, PathSegment, PreciseCapturingArgKind, PrimTy, QPath, Stmt, StmtKind, StructTailExpr, TraitBoundModifiers, Ty,
-    TyFieldPath, TyKind, TyPat, TyPatKind, UseKind, UseTree, WherePredicate, WherePredicateKind,
+    Path, PathSegment, PlaceExpr, PlaceExprKind, PreciseCapturingArgKind, PrimTy, QPath, Stmt, StmtKind, StructTailExpr,
+    TraitBoundModifiers, Ty, TyFieldPath, TyKind, TyPat, TyPatKind, UseKind, UseTree, WherePredicate,
+    WherePredicateKind,
 };
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::LateContext;
@@ -378,10 +379,12 @@ impl HirEqInterExpr<'_, '_, '_> {
                 GenericParamKind::Const {
                     ty: l_ty,
                     default: l_default,
+                    arg_pos: _,
                 },
                 GenericParamKind::Const {
                     ty: r_ty,
                     default: r_default,
+                    arg_pos: _,
                 },
             ) => self.eq_ty(l_ty, r_ty) && both(*l_default, *r_default, |l, r| self.eq_const_arg(l, r)),
             _ => false,
@@ -423,26 +426,26 @@ impl HirEqInterExpr<'_, '_, '_> {
             let Some(rstmt_span) = walk_span_to_context(right.span, rspan.ctxt) else {
                 return false;
             };
-            let lstmt_span = lstmt_span.data();
-            let rstmt_span = rstmt_span.data();
+            let (lstmt_span_lo, lstmt_span_hi) = lstmt_span.lo_hi();
+            let (rstmt_span_lo, rstmt_span_hi) = rstmt_span.lo_hi();
 
-            if lstmt_span.lo < lstart && rstmt_span.lo < rstart {
+            if lstmt_span_lo < lstart && rstmt_span_lo < rstart {
                 // Can happen when macros expand to multiple statements, or rearrange statements.
                 // Nothing in between the statements to check in this case.
                 continue;
             }
-            if lstmt_span.lo < lstart || rstmt_span.lo < rstart {
+            if lstmt_span_lo < lstart || rstmt_span_lo < rstart {
                 // Only one of the blocks had a weird macro.
                 return false;
             }
-            if !eq_span_tokens(self.inner.cx, lstart..lstmt_span.lo, rstart..rstmt_span.lo, |t| {
+            if !eq_span_tokens(self.inner.cx, lstart..lstmt_span_lo, rstart..rstmt_span_lo, |t| {
                 !matches!(t, Whitespace | Semi)
             }) {
                 return false;
             }
 
-            lstart = lstmt_span.hi;
-            rstart = rstmt_span.hi;
+            lstart = lstmt_span_hi;
+            rstart = rstmt_span_hi;
         }
 
         let (lend, rend) = match (left.expr, right.expr) {
@@ -657,6 +660,7 @@ impl HirEqInterExpr<'_, '_, '_> {
                 | ExprKind::Type(..)
                 | ExprKind::Unary(..)
                 | ExprKind::Yield(..)
+                | ExprKind::RawHandle(..)
                 | ExprKind::UnsafeBinderCast(..)
 
                 // --- Special cases that do not have a positive branch.
@@ -856,12 +860,11 @@ impl HirEqInterExpr<'_, '_, '_> {
     }
 
     fn eq_path_parameters(&mut self, left: &GenericArgs<'_>, right: &GenericArgs<'_>) -> bool {
-        if left.parenthesized == right.parenthesized {
-            over(left.args, right.args, |l, r| self.eq_generic_arg(l, r)) // FIXME(flip1995): may not work
-                && over(left.constraints, right.constraints, |l, r| self.eq_assoc_eq_constraint(l, r))
-        } else {
-            false
-        }
+        left.parenthesized == right.parenthesized
+            && over(left.args, right.args, |l, r| self.eq_generic_arg(l, r))  // FIXME(flip1995): may not work
+            && over(left.constraints, right.constraints, |l, r| {
+                self.eq_assoc_eq_constraint(l, r)
+            })
     }
 
     pub fn eq_path_segments<'tcx>(
@@ -1405,7 +1408,20 @@ impl<'a, 'tcx> SpanlessHash<'a, 'tcx> {
                     self.hash_ty(ty);
                 }
             },
+            ExprKind::RawHandle(expr) => self.hash_place_expr(expr),
             ExprKind::Err(_) => {},
+        }
+    }
+
+    pub fn hash_place_expr(&mut self, pe: &PlaceExpr<'_>) {
+        self.hash_qpath(&pe.path);
+        pe.projections.len().hash(&mut self.s);
+        for proj in pe.projections {
+            mem::discriminant(proj).hash(&mut self.s);
+            match *proj {
+                PlaceExprKind::Field(ident, _) => self.hash_name(ident.name),
+                PlaceExprKind::Deref(_) => {},
+            }
         }
     }
 

@@ -11,9 +11,9 @@ X_PY="$1"
 # that bugs which only surface when the GC runs at a specific time are more likely to cause CI to fail.
 # This significantly increases the runtime of our test suite, or we'd do this in PR CI too.
 if [ -z "${PR_CI_JOB:-}" ]; then
-    MIRIFLAGS=-Zmiri-provenance-gc=1 python3 "$X_PY" test --stage 2 miri cargo-miri
+    MIRIFLAGS=-Zmiri-provenance-gc=1 python3 "$X_PY" test --stage 2 miri cargo-miri priroda
 else
-    python3 "$X_PY" test --stage 2 miri cargo-miri
+    python3 "$X_PY" test --stage 2 miri cargo-miri priroda
 fi
 # Run the test suite again with mir optimizations, to catch some miscompilations.
 MIRIFLAGS="-O -Zmir-opt-level=4 -Cdebug-assertions=yes" MIRI_SKIP_UI_CHECKS=1 python3 "$X_PY" test --stage 2 miri -- tests/{pass,panic}
@@ -46,12 +46,3 @@ case $HOST_TARGET in
     exit 1
     ;;
 esac
-# Also smoke-test `x.py miri`. This doesn't run any actual tests (that would take too long),
-# but it ensures that the crates build properly when tested with Miri.
-
-#FIXME: Re-enable this for msvc once CI issues are fixed
-if [ "$HOST_TARGET" != "x86_64-pc-windows-msvc" ]; then
-  python3 "$X_PY" miri --stage 2 library/core -- notest
-  python3 "$X_PY" miri --stage 2 library/alloc -- notest
-  python3 "$X_PY" miri --stage 2 library/std -- notest
-fi

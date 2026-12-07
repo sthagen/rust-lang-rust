@@ -17,9 +17,6 @@
 //@ ignore-watchos needs the `.dSYM` files to be moved to the device
 //@ ignore-visionos needs the `.dSYM` files to be moved to the device
 
-// FIXME(#117097): backtrace (possibly unwinding mechanism) seems to be different on at least
-// `i686-mingw` (32-bit windows-gnu)? cc #128911.
-//@ ignore-windows-gnu
 //@ ignore-backends: gcc
 //@ ignore-msvc see #62897 and `backtrace-debuginfo.rs` test
 
@@ -44,6 +41,10 @@ fn main() {
         .strip_suffix("qemu: uncaught target signal 6 (Aborted) - core dumped\n")
         .unwrap_or(stderr);
 
-    assert!(stderr.contains("memory allocation of 42 bytes failed"), "{}", stderr);
+    assert!(
+        stderr.contains("memory allocation of 42 bytes (aligned to 1 byte) failed"),
+        "{}",
+        stderr
+    );
     assert!(stderr.contains("alloc_error_backtrace::main"), "{}", stderr);
 }

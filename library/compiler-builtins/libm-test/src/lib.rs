@@ -1,7 +1,7 @@
 #![cfg_attr(f16_enabled, feature(f16))]
 #![cfg_attr(f128_enabled, feature(f128))]
 #![allow(clippy::unusual_byte_groupings)] // sometimes we group by sign_exp_sig
-#![allow(unstable_name_collisions)] // FIXME(float_bits_const): remove when stable
+#![allow(unstable_name_collisions)] // FIXME(float_masks): remove when stable
 
 pub mod builtins_wrapper;
 pub mod domain;
@@ -24,6 +24,9 @@ use std::time::SystemTime;
 
 pub use f8_impl::{f8, hf8};
 pub use libm::support::{Float, Int, IntTy, MinInt};
+// Dev deps can't be optional, needed to avoid unused warnings
+#[cfg(feature = "build-musl")]
+use musl_math_sys as _;
 pub use num::{FloatExt, linear_ints, logspace};
 pub use op::{
     Arg0, Arg1, Arg2, BaseName, Group, Identifier, MathOp, OpCFn, OpCRet, OpRustArgs, OpRustFn,

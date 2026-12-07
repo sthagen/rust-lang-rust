@@ -7,7 +7,7 @@
 //! When removing a lint, make sure to also add a call to `register_removed` in
 //! compiler/rustc_lint/src/lib.rs.
 
-use crate::{declare_lint, declare_lint_pass, fcw};
+use crate::{declare_lint, fcw};
 
 pub mod hardwired {
     use super::*;
@@ -32,7 +32,6 @@ pub mod hardwired {
             BINDINGS_WITH_VARIANT_NAME,
             BREAK_WITH_LABEL_AND_LOOP,
             COHERENCE_LEAK_CHECK,
-            CONFLICTING_REPR_HINTS,
             CONST_EVALUATABLE_UNCHECKED,
             CONST_ITEM_MUTATION,
             DEAD_CODE,
@@ -83,6 +82,7 @@ pub mod hardwired {
             NEVER_TYPE_FALLBACK_FLOWING_INTO_UNSAFE,
             NON_CONTIGUOUS_RANGE_ENDPOINTS,
             NON_EXHAUSTIVE_OMITTED_PATTERNS,
+            NO_LINK_ATTRIBUTES,
             OUT_OF_SCOPE_MACRO_CALLS,
             OVERLAPPING_RANGE_ENDPOINTS,
             PARTIAL_STACK_PROTECTOR,
@@ -125,6 +125,7 @@ pub mod hardwired {
             UNCONDITIONAL_PANIC,
             UNCONDITIONAL_RECURSION,
             UNCOVERED_PARAM_IN_PROJECTION,
+            UNEVALUATED_DEFAULT_FIELD_VALUE,
             UNEXPECTED_CFGS,
             UNFULFILLED_LINT_EXPECTATIONS,
             UNINHABITED_STATIC,
@@ -146,6 +147,7 @@ pub mod hardwired {
             UNUSED_ASSOCIATED_TYPE_BOUNDS,
             UNUSED_ATTRIBUTES,
             UNUSED_CRATE_DEPENDENCIES,
+            UNUSED_DOC_COMMENTS,
             UNUSED_EXTERN_CRATES,
             UNUSED_FEATURES,
             UNUSED_IMPORTS,
@@ -243,42 +245,6 @@ declare_lint! {
         report_in_deps: true,
     };
     crate_level_only
-}
-
-declare_lint! {
-    /// The `conflicting_repr_hints` lint detects [`repr` attributes] with
-    /// conflicting hints.
-    ///
-    /// [`repr` attributes]: https://doc.rust-lang.org/reference/type-layout.html#representations
-    ///
-    /// ### Example
-    ///
-    /// ```rust,compile_fail
-    /// #[repr(u32, u64)]
-    /// enum Foo {
-    ///     Variant1,
-    /// }
-    /// ```
-    ///
-    /// {{produces}}
-    ///
-    /// ### Explanation
-    ///
-    /// The compiler incorrectly accepted these conflicting representations in
-    /// the past. This is a [future-incompatible] lint to transition this to a
-    /// hard error in the future. See [issue #68585] for more details.
-    ///
-    /// To correct the issue, remove one of the conflicting hints.
-    ///
-    /// [issue #68585]: https://github.com/rust-lang/rust/issues/68585
-    /// [future-incompatible]: ../index.md#future-incompatible-lints
-    pub CONFLICTING_REPR_HINTS,
-    Deny,
-    "conflicts between `#[repr(..)]` hints that were previously accepted and used in practice",
-    @future_incompatible = FutureIncompatibleInfo {
-        reason: fcw!(FutureReleaseError #68585),
-        report_in_deps: true,
-    };
 }
 
 declare_lint! {
@@ -3480,8 +3446,6 @@ declare_lint! {
     };
 }
 
-declare_lint_pass!(UnusedDocComment => [UNUSED_DOC_COMMENTS]);
-
 declare_lint! {
     /// The `missing_abi` lint detects cases where the ABI is omitted from
     /// `extern` declarations.
@@ -5982,4 +5946,71 @@ declare_lint! {
         report_in_deps: false,
     };
     crate_level_only
+}
+
+declare_lint! {
+    /// The `unevaluated_default_field_value` lint detects default field values that don't get
+    /// evaluated at the definition site because the corresponding struct or enum has type or const
+    /// parameters, meaning they only get evaluated when the struct or enum gets constructed using
+    /// that default (post-monormophization).
+    ///
+    /// ### Example
+    ///
+    /// ```rust,no_run
+    /// #![feature(default_field_values)]
+    ///
+    /// struct Struct<const T: u8> {
+    ///     field1: u8 = 100 + T, // none of these values will be checked until `Struct` is
+    ///     field2: u8 = 100,     // constructed, even if they don't refer to the cont param
+    /// }
+    /// ```
+    ///
+    /// {{produces}}
+    ///
+    /// ### Explanation
+    ///
+    /// Const evaluation requires all values to be known. In the case of default field values, they
+    /// will get evaluated eagerly, but if there are any type or const parameters, the evaluation of
+    /// the default will only occur when materializing a value of its owning struct *and* leaving
+    /// the field with a default value unspecified. For the example above, if you wrote
+    /// `let _: Struct<180> = Struct { .. };`, you would get a const evaluation compile error.
+    ///
+    /// This inconsistency can be confusing, and surprising, because the fields *are* sometimes
+    /// evaluated eagerly.
+    pub UNEVALUATED_DEFAULT_FIELD_VALUE,
+    Warn,
+    r#"detects default field values on types that have const parameters"#,
+    @feature_gate = default_field_values;
+}
+
+declare_lint! {
+    /// The `no_link_attributes` lint detects that you used `#[no_link]` on an
+    /// `extern crate` item.
+    ///
+    /// ### Example
+    ///
+    /// ```rust,compile_fail
+    /// #[no_link]
+    /// extern crate std;
+    /// ```
+    ///
+    /// {{produces}}
+    ///
+    /// ### Explanation
+    ///
+    /// This is a pre-1.0 attribute that accidentally got stabilized. It was only meant
+    /// for compiler plugins which we no longer support, not for regular crates. It is
+    /// rather fragile and can easily lead to linker errors depending on where rustc
+    /// decides to codegen functions and statics, which varies between rustc versions. It
+    /// might also be unsound if a crate for example expects a global constructor it
+    /// defined to run. Using it doesn't have an effect on the size of the produced
+    /// binaries except when it defines a `#[used]` static given that we remove all unused
+    /// functions and statics at link time already.
+    pub NO_LINK_ATTRIBUTES,
+    Deny,
+    "detects usage of `#[no_link]` on `extern crate` items",
+    @future_incompatible = FutureIncompatibleInfo {
+        reason: fcw!(FutureReleaseError #164032),
+        report_in_deps: true,
+    };
 }

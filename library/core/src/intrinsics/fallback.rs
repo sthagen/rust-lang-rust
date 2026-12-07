@@ -41,7 +41,7 @@ impl_carrying_mul_add_by_widening! {
     i16 u16 i32,
     i32 u32 i64,
     i64 u64 i128,
-    isize usize UDoubleSize,
+    isize usize IDoubleSize,
 }
 
 #[cfg(target_pointer_width = "16")]
@@ -50,6 +50,13 @@ type UDoubleSize = u32;
 type UDoubleSize = u64;
 #[cfg(target_pointer_width = "64")]
 type UDoubleSize = u128;
+
+#[cfg(target_pointer_width = "16")]
+type IDoubleSize = i32;
+#[cfg(target_pointer_width = "32")]
+type IDoubleSize = i64;
+#[cfg(target_pointer_width = "64")]
+type IDoubleSize = i128;
 
 #[inline]
 const fn wide_mul_u128(a: u128, b: u128) -> (u128, u128) {
@@ -152,8 +159,7 @@ impl_disjoint_bitor! {
     i8, i16, i32, i64, i128, isize,
 }
 
-#[rustc_const_unstable(feature = "core_intrinsics_fallbacks", issue = "none")]
-pub const trait FunnelShift: Copy + 'static {
+pub trait FunnelShift: Copy + 'static {
     /// We just need the trait indirection to handle different types
     /// since calling intrinsics with generics doesn't work.
     ///
@@ -175,14 +181,9 @@ pub const trait FunnelShift: Copy + 'static {
 
 macro_rules! impl_funnel_shifts {
     ($($type:ident),*) => {$(
-        #[rustc_const_unstable(feature = "core_intrinsics_fallbacks", issue = "none")]
-        const impl FunnelShift for $type {
-            #[cfg_attr(miri, track_caller)]
+        impl FunnelShift for $type {
             #[inline]
             unsafe fn unchecked_funnel_shl(self, right: Self, shift: u32) -> Self {
-                // This implementation is also used by Miri so we have to check the precondition.
-                // SAFETY: this is guaranteed by the caller
-                unsafe { super::assume(shift < $type::BITS) };
                 if shift == 0 {
                     self
                 } else {
@@ -202,12 +203,8 @@ macro_rules! impl_funnel_shifts {
                 }
             }
 
-            #[cfg_attr(miri, track_caller)]
             #[inline]
             unsafe fn unchecked_funnel_shr(self, right: Self, shift: u32) -> Self {
-                // This implementation is also used by Miri so we have to check the precondition.
-                // SAFETY: this is guaranteed by the caller
-                unsafe { super::assume(shift < $type::BITS) };
                 if shift == 0 {
                     right
                 } else {

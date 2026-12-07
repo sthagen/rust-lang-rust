@@ -22,7 +22,7 @@ use super::sidebar::{ModuleLike, Sidebar, print_sidebar, sidebar_module_like};
 use super::{AllTypes, StylePath};
 use crate::clean::types::ExternalLocation;
 use crate::clean::utils::has_doc_flag;
-use crate::clean::{self, ExternalCrate};
+use crate::clean::{self, ExternalCrate, ItemKind};
 use crate::config::{EmitType, ModuleSorting, RenderOptions};
 use crate::docfs::{DocFS, PathError};
 use crate::error::Error;
@@ -100,9 +100,11 @@ impl ContextInfo {
 /// Shared mutable state used in [`Context`] and elsewhere.
 pub(crate) struct SharedContext<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
-    /// The path to the crate root source minus the file name.
-    /// Used for simplifying paths to the highlighted source code files.
-    pub(crate) src_root: PathBuf,
+    /// The local source root, used to determine which files belong in the source sidebar.
+    pub(crate) local_src_root: PathBuf,
+    /// The crate's source root after documentation-scoped remapping.
+    /// Used to construct source pages and links.
+    pub(crate) doc_src_root: PathBuf,
     /// This describes the layout of each page, and is not modified after
     /// creation of the context (contains info like the favicon and added html).
     pub(crate) layout: layout::Layout,
@@ -383,22 +385,18 @@ impl<'tcx> Context<'tcx> {
 
     pub(crate) fn href_from_span(&self, span: clean::Span, with_lines: bool) -> Option<String> {
         let mut root = self.root_path();
-        let mut path: String;
+        let path: String;
         let cnum = span.cnum(self.sess());
 
         // We can safely ignore synthetic `SourceFile`s.
-        let file = match span.filename(self.sess()) {
-            FileName::Real(ref path) => path
-                .local_path()
-                .unwrap_or(path.path(RemapPathScopeComponents::DOCUMENTATION))
-                .to_path_buf(),
-            _ => return None,
+        let FileName::Real(file) = span.filename(self.sess()) else {
+            return None;
         };
-        let file = &file;
 
         let krate_sym;
         let (krate, path) = if cnum == LOCAL_CRATE {
-            if let Some(path) = self.shared.local_sources.get(file) {
+            // Local source pages are indexed by their local filesystem paths.
+            if let Some(path) = self.shared.local_sources.get(file.local_path()?) {
                 (self.shared.layout.krate.as_str(), path)
             } else {
                 return None;
@@ -418,29 +416,14 @@ impl<'tcx> Context<'tcx> {
                 ExternalLocation::Unknown => return None,
             };
 
-            let href = RefCell::new(PathBuf::new());
-            sources::clean_path(
+            path = sources::source_page_path(
                 &src_root,
-                file,
-                |component| {
-                    href.borrow_mut().push(component);
-                },
-                || {
-                    href.borrow_mut().pop();
-                },
-            );
-
-            path = href.into_inner().to_string_lossy().into_owned();
-
-            if let Some(c) = path.as_bytes().last()
-                && *c != b'/'
-            {
-                path.push('/');
-            }
-
-            let mut fname = file.file_name().expect("source has no filename").to_os_string();
-            fname.push(".html");
-            path.push_str(&fname.to_string_lossy());
+                file.path(RemapPathScopeComponents::DOCUMENTATION),
+            )?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
             krate_sym = krate;
             (krate_sym.as_str(), &path)
         };
@@ -525,7 +508,7 @@ impl<'tcx> Context<'tcx> {
             ..
         } = options;
 
-        let src_root = match krate.src(tcx) {
+        let local_src_root = match krate.src(tcx) {
             FileName::Real(ref p) => {
                 match p
                     .local_path()
@@ -538,6 +521,7 @@ impl<'tcx> Context<'tcx> {
             }
             _ => PathBuf::new(),
         };
+        let doc_src_root = krate.src_root(tcx);
         // If user passed in `--playground-url` arg, we fill in crate name here
         let mut playground = None;
         if let Some(url) = playground_url {
@@ -584,7 +568,7 @@ impl<'tcx> Context<'tcx> {
         let (local_sources, matches) = collect_spans_and_sources(
             tcx,
             &krate,
-            &src_root,
+            &doc_src_root,
             include_sources,
             generate_link_to_definition,
         );
@@ -592,7 +576,8 @@ impl<'tcx> Context<'tcx> {
         let (sender, receiver) = channel();
         let scx = SharedContext {
             tcx,
-            src_root,
+            local_src_root,
+            doc_src_root,
             local_sources,
             issue_tracker_base_url,
             layout,
@@ -725,14 +710,12 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
 
         info!("Recursing into {}", self.dst.display());
 
-        if !item.is_stripped() {
-            let buf = self.render_item(item, true);
-            // buf will be empty if the module is stripped and there is no redirect for it
-            if !buf.is_empty() {
-                self.shared.ensure_dir(&self.dst)?;
-                let joint_dst = self.dst.join("index.html");
-                self.shared.fs.write(joint_dst, buf)?;
-            }
+        let buf = self.render_item(item, true);
+        // buf will be empty if the module is stripped and there is no redirect for it
+        if !buf.is_empty() {
+            self.shared.ensure_dir(&self.dst)?;
+            let joint_dst = self.dst.join("index.html");
+            self.shared.fs.write(joint_dst, buf)?;
         }
         if !self.info.is_inside_inlined_module {
             if let Some(def_id) = item.def_id()
@@ -747,11 +730,7 @@ impl<'tcx> FormatRenderer<'tcx> for Context<'tcx> {
 
         // Render sidebar-items.js used throughout this module.
         if !self.info.render_redirect_pages {
-            let (clean::StrippedItem(clean::ModuleItem(ref module))
-            | clean::ModuleItem(ref module)) = item.kind
-            else {
-                unreachable!()
-            };
+            let ItemKind::Module(module) = item.kind.unstripped() else { unreachable!() };
             let items = self.build_sidebar_items(module);
             let js_dst = self.dst.join(format!("sidebar-items{}.js", self.shared.resource_suffix));
             let v = format!("window.SIDEBAR_ITEMS = {};", serde_json::to_string(&items).unwrap());

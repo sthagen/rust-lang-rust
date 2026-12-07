@@ -3,7 +3,7 @@
 This page is about the test suite named `rustdoc-html` used to test the HTML output of `rustdoc`.
 For other rustdoc-specific test suites, see [Rustdoc test suites].
 
-Each test file in this test suite is simply a Rust source file `file.rs` sprinkled with
+Each test file in this test suite is simply a Rust source file sprinkled with
 so-called *directives* located inside normal Rust code comments.
 These come in two flavors: *Compiletest* and *HtmlDocCk*.
 
@@ -62,6 +62,9 @@ Use the special string `{{channel}}` in XPaths, `PATTERN` arguments and [snapsho
 if you'd like to refer to the URL `https://doc.rust-lang.org/CHANNEL` where `CHANNEL` refers to the
 current release channel (e.g, `stable` or `nightly`).
 
+Directives can be made conditional on a particular revision.
+[Read this][revisions] to learn more.
+
 Listed below are all possible directives:
 
 [XPath]: https://en.wikipedia.org/wiki/XPath
@@ -116,8 +119,9 @@ Checks that there are exactly `COUNT` matches for `XPATH` within the file given 
 > Usage: `//@ snapshot NAME PATH XPATH`
 
 Checks that the element / text selected by `XPATH` in the file given by `PATH` matches the
-pre-recorded subtree or text (the "snapshot") in file `FILE_STEM.NAME.html` where `FILE_STEM`
-is the file stem of the test file.
+pre-recorded subtree or text (the "snapshot") in file `FILE_STEM.NAME.html`
+(or `FILE_STEM.NAME.REVISION.html` per [revision][revisions] `REVISION`)
+where `FILE_STEM` is the file stem of the test file.
 
 Pass the `--bless` option to `compiletest` to accept the current subtree/text as expected.
 This will overwrite the aforementioned file (or create it if it doesn't exist).
@@ -145,8 +149,8 @@ Checks that the directory given by `PATH` contains exactly `ENTRIES`.
 ## Compiletest Directives (Brief)
 
 As mentioned in the introduction, you also have access to [compiletest directives].
-Most importantly, they allow you to register auxiliary crates and
-to pass flags to the `rustdoc` binary under test.
+Most importantly,
+they allow you to register auxiliary crates and to pass flags to the `rustdoc` binary under test.
 It's *strongly recommended* to read that chapter if you don't know anything about them yet.
 
 Here are some details that are relevant to this test suite specifically:
@@ -177,9 +181,9 @@ the original negative check failing.
 
 **Note**: Please avoid the use of *negated* checks!
 
-**Tip**: If you can't avoid it, please **always** pair it with an analogous positive check in the
-immediate vicinity, so people changing "the shape" have a chance to notice and to update the
-negated check!
+**Tip**: If you can't avoid it,
+please **always** pair it with an analogous positive check in the immediate vicinity,
+so people changing "the shape" have a chance to notice and to update the negated check!
 
 ## Limitations
 
@@ -190,7 +194,5 @@ This leads to several limitations:
 * Many XPath features (functions, axies, etc.) are not supported.
 * Only well-formed HTML can be parsed (hopefully rustdoc doesn't output mismatched tags).
 
-Furthmore, compiletest [revisions] are not supported.
-
-[revisions]: ../tests/compiletest.md#revisions
 [compiletest directives]: ../tests/directives.md
+[revisions]: ../tests/compiletest.md#revisions

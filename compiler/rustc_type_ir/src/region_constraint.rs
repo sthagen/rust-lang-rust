@@ -1,4 +1,5 @@
 //! The bulk of the logic for implementing `-Zassumptions-on-binders`
+use std::ops::Deref;
 
 use derive_where::derive_where;
 use indexmap::IndexSet;
@@ -9,7 +10,8 @@ use rustc_macros::StableHash_NoContext;
 use rustc_type_ir_macros::{GenericTypeVisitable, TypeFoldable_Generic, TypeVisitable_Generic};
 use tracing::{debug, instrument};
 
-use crate::Const;
+use crate::region_constraint::LeafRegionConstraint::AliasTyOutlivesViaEnv;
+use crate::{BoundTyKind, Const};
 
 // Workaround for TransitiveRelation being in rustc_data_structures which isn't accessible on stable
 #[cfg(not(feature = "nightly"))]
@@ -48,15 +50,17 @@ impl<T> Default for TransitiveRelationBuilder<T> {
     }
 }
 
+use smallvec::SmallVec;
+
 use crate::data_structures::IndexMap;
 use crate::fold::TypeSuperFoldable;
 use crate::inherent::*;
 use crate::relate::{Relate, RelateResult, TypeRelation, VarianceDiagInfo};
 use crate::visit::TypeVisitableExt;
 use crate::{
-    AliasTy, Binder, BoundRegion, BoundVar, BoundVariableKind, ClauseKind, DebruijnIndex,
-    InferCtxtLike, Interner, IsRigid, OutlivesClause, Region, RegionKind, TyKind, TypeFoldable,
-    TypeFolder, TypingMode, UniverseIndex, Variance, elaborate, max_universe,
+    AliasTy, Binder, BoundRegion, BoundRegionKind, BoundVar, BoundVariableKind, ClauseKind,
+    DebruijnIndex, InferCtxtLike, Interner, IsRigid, OutlivesClause, Region, RegionKind, TyKind,
+    TypeFoldable, TypeFolder, TypingMode, UniverseIndex, Variance, elaborate, max_universe,
     set_aliases_to_non_rigid,
 };
 
@@ -166,12 +170,30 @@ impl<I: Interner> Assumptions<I> {
     }
 }
 
-#[derive_where(Clone, Hash, PartialEq, Eq; I: Interner, S)]
+/// The span stored in a [`RegionConstraint`] and friends.
+///
+/// Constraints are created with spans during type checking, but are also stored
+/// without any span, e.g. in query responses, in which case [`NoSpan`] is used.
+/// This trait exists so that code which is generic over the span only needs a
+/// single bound instead of repeating all of the supertrait bounds.
+pub trait ConstraintSpan: Clone + std::fmt::Debug + Eq + std::hash::Hash {}
+
+/// Placeholder for constraints which do not carry a span, see [`ConstraintSpan`].
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+#[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
+pub struct NoSpan;
+
+impl ConstraintSpan for NoSpan {}
+
+#[cfg(feature = "nightly")]
+impl ConstraintSpan for rustc_span::Span {}
+
+#[derive_where(Clone, Hash, PartialEq, Eq; I: Interner)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub enum LeafRegionConstraint<I: Interner, S: Clone = ()> {
-    Ambiguity(S),
-    RegionOutlives(Region<I>, Region<I>, S),
+pub enum LeafRegionConstraint<I: Interner> {
+    Ambiguity,
+    RegionOutlives(Region<I>, Region<I>),
     /// Requirement that a (potentially higher ranked) alias outlives some (potentially higher ranked)
     /// region due to an assumption in the environment. This cannot be satisfied via component outlives
     /// or item bounds.
@@ -181,7 +203,7 @@ pub enum LeafRegionConstraint<I: Interner, S: Clone = ()> {
     ///
     /// We eagerly destructure alias outlives requirements into region outlives requirements corresponding to
     /// component outlives & item bound outlives rules, leaving only param env candidates.
-    AliasTyOutlivesViaEnv(Binder<I, (AliasTy<I>, Region<I>)>, S),
+    AliasTyOutlivesViaEnv(Binder<I, (AliasTy<I>, Region<I>)>),
     /// This is an `I::Ty` for two reasons:
     /// 1. We need the type visitable impl to be able to `visit_ty` on this so canonicalization
     ///    knows about the placeholder
@@ -191,98 +213,77 @@ pub enum LeafRegionConstraint<I: Interner, S: Clone = ()> {
     ///
     /// We cannot eagerly look at assumptions as we are usually working with an incomplete set of assumptions
     /// and there may wind up being assumptions we can use to prove this when we're in a smaller universe.
-    PlaceholderTyOutlives(I::Ty, Region<I>, S),
+    PlaceholderTyOutlives(I::Ty, Region<I>),
 }
 
-impl<I: Interner, S: Clone> std::fmt::Debug for LeafRegionConstraint<I, S> {
+impl<I: Interner> std::fmt::Debug for LeafRegionConstraint<I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         match self {
-            Self::Ambiguity(_span) => write!(f, "Ambiguity"),
-            Self::RegionOutlives(r1, r2, _span) => {
-                f.debug_tuple("RegionOutlives").field(r1).field(r2).finish()
+            Self::Ambiguity => f.write_str("ambiguity"),
+            Self::RegionOutlives(r1, r2) => {
+                r1.fmt(f)?;
+                f.write_str(": ")?;
+                r2.fmt(f)
             }
-            Self::AliasTyOutlivesViaEnv(bound_outlives, _span) => {
-                f.debug_tuple("AliasTyOutlivesViaEnv").field(bound_outlives).finish()
+            Self::AliasTyOutlivesViaEnv(bound_outlives) => {
+                f.write_str("for<")?;
+                bound_outlives.bound_vars().fmt(f)?;
+                f.write_str(">")?;
+                let (ty, r) = bound_outlives.skip_binder();
+                ty.fmt(f)?;
+                f.write_str(": ")?;
+                r.fmt(f)
             }
-            Self::PlaceholderTyOutlives(ty, r, _span) => {
-                f.debug_tuple("PlaceholderTyOutlives").field(ty).field(r).finish()
+            Self::PlaceholderTyOutlives(ty, r) => {
+                ty.fmt(f)?;
+                f.write_str(": ")?;
+                r.fmt(f)
             }
         }
     }
 }
 
-impl<I: Interner> LeafRegionConstraint<I> {
-    pub fn with_span<S: Clone + std::fmt::Debug + Eq + std::hash::Hash>(
-        self,
-        span: S,
-    ) -> LeafRegionConstraint<I, S> {
-        use LeafRegionConstraint::*;
-
-        match self {
-            Ambiguity(()) => Ambiguity(span),
-            RegionOutlives(r1, r2, ()) => RegionOutlives(r1, r2, span),
-            AliasTyOutlivesViaEnv(bound_outlives, ()) => {
-                AliasTyOutlivesViaEnv(bound_outlives, span)
-            }
-            PlaceholderTyOutlives(ty, r, ()) => PlaceholderTyOutlives(ty, r, span),
-        }
-    }
-}
-
-impl<I: Interner, S: Clone + std::fmt::Debug + Eq + std::hash::Hash> LeafRegionConstraint<I, S> {
-    pub fn without_span(self) -> LeafRegionConstraint<I> {
-        use LeafRegionConstraint::*;
-
-        match self {
-            Ambiguity(_) => Ambiguity(()),
-            RegionOutlives(r1, r2, _) => RegionOutlives(r1, r2, ()),
-            AliasTyOutlivesViaEnv(bound_outlives, _) => AliasTyOutlivesViaEnv(bound_outlives, ()),
-            PlaceholderTyOutlives(ty, r, _) => PlaceholderTyOutlives(ty, r, ()),
-        }
-    }
-
-    pub fn span(&self) -> S {
-        use LeafRegionConstraint::*;
-
-        let (Ambiguity(s)
-        | RegionOutlives(_, _, s)
-        | AliasTyOutlivesViaEnv(_, s)
-        | PlaceholderTyOutlives(_, _, s)) = self;
-        s.clone()
-    }
-}
-
-#[derive_where(Clone, Hash, PartialEq, Eq, Debug; I: Interner, S)]
+#[derive_where(Clone, Hash, PartialEq, Eq; I: Interner, S)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
 /// An OR of AND of LEAF constraints. Always in "canonical form" meaning:
-/// - No two ANDs are equivalent
+/// - No AND is a superset of another AND
 /// - All ANDs are in canonical form
 /// - If any AND is empty, i.e. trivially true, it is the only AND
-///
-/// FIXME(-Zassumptions-on-binders): We should consider a more general canonical form which also
-/// drops any AND that is a superset of another AND. Proving the superset requires strictly more
-/// than proving the subset, so it can never be the candidate which makes the OR hold. E.g.
-/// `OR(AND('a: 'b), AND('a: 'b, 'b: 'c))` really ought to just be `OR(AND('a: 'b))`. Only keeping
-/// an empty AND is the degenerate case of that rule.
-pub struct Or<I: Interner, S: Clone + std::fmt::Debug = ()>(pub Box<[And<I, S>]>);
+// FIXME(-Zassumptions-on-binders): move to a separate module to avoid accidental
+// mutation in this module?
+pub struct Or<I: Interner, S: Clone + std::fmt::Debug = NoSpan>(SmallVec<[And<I, S>; 1]>);
 impl<I: Interner> Or<I> {
-    pub fn with_spans<S: Clone + std::fmt::Debug + Eq + std::hash::Hash>(
-        self,
-        span: S,
-    ) -> Or<I, S> {
+    pub fn with_spans<S: ConstraintSpan>(self, span: S) -> Or<I, S> {
         Or(self.0.into_iter().map(|and| and.with_spans(span.clone())).collect())
     }
 }
-impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> Or<I, S> {
+enum AndRelation {
+    /// example:
+    /// existed: OR(AND('a: 'b))
+    /// new: AND('a: 'b, 'b: 'c)
+    Subset,
+
+    /// example:
+    /// existed: OR(AND('a: 'b, 'b: 'c))
+    /// new: AND('a: 'b)
+    Superset,
+
+    /// example:
+    /// existed: OR(AND('a: 'b))
+    /// new: AND('a: 'c)
+    Incomparable,
+}
+
+impl<I: Interner, S: ConstraintSpan> Or<I, S> {
     pub fn new_true() -> Self {
-        Self(Box::new([And::new_true()]))
+        Self(SmallVec::from_buf([And::new_true()]))
     }
 
     pub fn is_true(&self) -> bool {
         // OR([AND([])])
         if let [and] = &*self.0
-            && and.0.len() == 0
+            && and.0.is_empty()
         {
             true
         } else {
@@ -291,19 +292,18 @@ impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> Or<I, S> {
     }
 
     pub fn new_false() -> Self {
-        Self(Box::new([]))
+        Self(SmallVec::new())
     }
 
     pub fn is_false(&self) -> bool {
         // OR([])
-        self.0.len() == 0
+        self.0.is_empty()
     }
 
     pub fn new(i: impl IntoIterator<Item = And<I, S>>) -> Self {
-        let ands = i.into_iter().collect::<Vec<_>>().into_boxed_slice();
-        let mut new_ands: Vec<And<I, S>> = Vec::new();
+        let mut new_ands: SmallVec<[And<I, S>; _]> = SmallVec::new();
 
-        for and in ands {
+        for and in i {
             // An empty AND is trivially true, which makes the whole OR true no matter what the
             // other candidates are. `And::new` discards leaf constraints which are trivially
             // true, so this is how e.g. a reflexive `'a: 'a` candidate discharges an OR.
@@ -311,24 +311,37 @@ impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> Or<I, S> {
                 return Self::new_true();
             }
 
-            // FIXME(-Zassumptions-on-binders): We only discard an AND which is equivalent to one
-            // we already have. More generally we should discard any AND which is a superset of
-            // another, as it requires strictly more to hold. E.g. the second AND in
-            // `OR(AND('a: 'b), AND('a: 'b, 'b: 'c))` is never the one which makes the OR true.
-            if new_ands.iter().all(|c| !c.is_and_equivalent_to(&and)) {
-                new_ands.push(and)
+            // Currently, this is a more general canonical form:
+            // comparing the existing `new_ands` with a new `and`,
+            // we always keep the and with fewer constraints in new_ands.
+            // In particular, the equivalent case is also classified under the subset branch, and no push operation is performed.
+            let mut is_subset_new = false;
+            new_ands.retain(|c| {
+                let relation = c.compare_and_relation(&and);
+                match relation {
+                    AndRelation::Superset => false,
+                    AndRelation::Subset => {
+                        is_subset_new = true;
+                        return true;
+                    }
+                    AndRelation::Incomparable => true,
+                }
+            });
+            if is_subset_new {
+                continue;
             }
+            new_ands.push(and);
         }
 
-        Self(new_ands.into_boxed_slice())
+        Self(new_ands)
     }
 
     pub fn new_ambig(s: S) -> Self {
-        Or::new_leaf(LeafRegionConstraint::Ambiguity(s))
+        Or::new_leaf(LeafRegionConstraint::Ambiguity, s)
     }
 
-    pub fn new_leaf(l: LeafRegionConstraint<I, S>) -> Self {
-        Or::new([And::new([l])])
+    pub fn new_leaf(l: LeafRegionConstraint<I>, s: S) -> Self {
+        Or::new([And::new([(l, s)])])
     }
 
     pub fn build_and(a: Or<I, S>, b: Or<I, S>) -> Self {
@@ -355,67 +368,172 @@ impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> Or<I, S> {
     }
 }
 
-#[derive_where(Clone, Hash, PartialEq, Eq, Debug; I: Interner, S)]
+impl<I: Interner, S: Clone + std::fmt::Debug> std::fmt::Debug for Or<I, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            f.write_str("false")
+        } else if let [single] = &*self.0 {
+            single.fmt(f)
+        } else {
+            f.write_str("or ")?;
+            f.debug_set().entries(&self.0).finish()
+        }
+    }
+}
+
+impl<I: Interner, S: Clone + std::fmt::Debug> IntoIterator for Or<I, S> {
+    type Item = And<I, S>;
+    type IntoIter = <SmallVec<[And<I, S>; 1]> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, I: Interner, S: Clone + std::fmt::Debug> IntoIterator for &'a Or<I, S> {
+    type Item = &'a And<I, S>;
+    type IntoIter = <&'a SmallVec<[And<I, S>; 1]> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&self.0).into_iter()
+    }
+}
+
+impl<I: Interner, S: Clone + std::fmt::Debug> Deref for Or<I, S> {
+    type Target = SmallVec<[And<I, S>; 1]>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive_where(Clone, Hash, PartialEq, Eq; I: Interner, S)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
 /// An AND of leaf constraints. Always in "canonical form", meaning:
 /// - No leaf constraints are present twice in this AND
 /// - No leaf constraint is trivially true, i.e. a reflexive `'a: 'a`
-pub struct And<I: Interner, S: Clone + std::fmt::Debug = ()>(pub Box<[LeafRegionConstraint<I, S>]>);
+/// - Bound vars are always Anon
+// FIXME(-Zassumptions-on-binders): move to a separate module to avoid accidental
+// mutation in this module?
+pub struct And<I: Interner, S: Clone + std::fmt::Debug = NoSpan>(
+    SmallVec<[(LeafRegionConstraint<I>, S); 1]>,
+);
 impl<I: Interner> And<I> {
-    pub fn with_spans<S: Clone + std::fmt::Debug + Eq + std::hash::Hash>(
-        self,
-        span: S,
-    ) -> And<I, S> {
-        And(self.0.into_iter().map(|leaf| leaf.with_span(span.clone())).collect())
+    pub fn with_spans<S: ConstraintSpan>(self, span: S) -> And<I, S> {
+        And(self.0.into_iter().map(|(leaf, _)| (leaf, span.clone())).collect())
     }
 }
-impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> And<I, S> {
+impl<I: Interner, S: ConstraintSpan> And<I, S> {
     pub fn new_true() -> Self {
-        Self(Box::new([]))
+        Self(SmallVec::new())
     }
 
-    pub fn new(i: impl IntoIterator<Item = LeafRegionConstraint<I, S>>) -> Self {
+    pub fn new(i: impl IntoIterator<Item = (LeafRegionConstraint<I>, S)>) -> Self {
         let mut seen = IndexSet::new();
         And(i
             .into_iter()
-            .filter(|leaf| {
+            .filter(|(leaf, _)| {
+                leaf.debug_assert_anon_bound_vars();
                 // Outlives is reflexive so a `'a: 'a` leaf is always true and carries no
                 // information. Dropping it here keeps the rest of the code from having to special
                 // case it, and is what lets an OR with a reflexive candidate be recognized as true.
-                if let LeafRegionConstraint::RegionOutlives(r1, r2, _) = leaf
+                if let LeafRegionConstraint::RegionOutlives(r1, r2) = leaf
                     && r1 == r2
                 {
                     return false;
                 }
 
-                if seen.contains(&leaf.clone().without_span()) {
+                if seen.contains(leaf) {
                     false
                 } else {
-                    seen.insert(leaf.clone().without_span());
+                    seen.insert(leaf.clone());
                     true
                 }
             })
             .collect())
     }
 
-    fn is_and_equivalent_to(&self, other: &And<I, S>) -> bool {
+    /// Return the index of the added leaf.
+    /// It's not necessarily the last entry since we have deduplication.
+    pub fn add(&mut self, leaf: LeafRegionConstraint<I>, span: S) -> Option<usize> {
+        if let LeafRegionConstraint::RegionOutlives(r1, r2) = leaf
+            && r1 == r2
+        {
+            return None;
+        }
+        self.0.iter().position(|(x, _)| x == &leaf).or_else(|| {
+            self.0.push((leaf, span));
+            Some(self.0.len() - 1)
+        })
+    }
+
+    pub fn pop(&mut self) -> Option<(LeafRegionConstraint<I>, S)> {
+        self.0.pop()
+    }
+
+    fn compare_and_relation(&self, other: &And<I, S>) -> AndRelation {
         let this = self.clone().0;
         let other = other.clone().0;
 
-        this.iter()
-            .all(|c1| other.iter().any(|c2| c1.clone().without_span() == c2.clone().without_span()))
-            && other.iter().all(|c2| {
-                this.iter().any(|c1| c1.clone().without_span() == c2.clone().without_span())
-            })
+        // if newcome is superset
+        // In particular, the equivalent case is also classified under the subset branch
+        if this.iter().all(|(c1, _)| other.iter().any(|(c2, _)| c1 == c2)) {
+            return AndRelation::Subset;
+        }
+
+        // if newcome is subset
+        if other.iter().all(|(c2, _)| this.iter().any(|(c1, _)| c1 == c2)) {
+            return AndRelation::Superset;
+        }
+        return AndRelation::Incomparable;
     }
 
     pub fn without_spans(self) -> And<I> {
-        And(self.0.into_iter().map(|leaf| leaf.without_span()).collect())
+        And(self.0.into_iter().map(|(leaf, _)| (leaf, NoSpan)).collect())
     }
 }
 
-#[derive_where(Clone, Hash, PartialEq, Debug; I: Interner, S)]
+impl<I: Interner, S: Clone + std::fmt::Debug> std::fmt::Debug for And<I, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            f.write_str("true")
+        } else if let [(single, _span)] = &*self.0 {
+            single.fmt(f)
+        } else {
+            f.write_str("and ")?;
+            f.debug_set().entries(self.iter().map(|(l, _)| l)).finish()
+        }
+    }
+}
+
+impl<I: Interner, S: Clone + std::fmt::Debug> IntoIterator for And<I, S> {
+    type Item = (LeafRegionConstraint<I>, S);
+    type IntoIter = <SmallVec<[(LeafRegionConstraint<I>, S); 1]> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, I: Interner, S: Clone + std::fmt::Debug> IntoIterator for &'a And<I, S> {
+    type Item = &'a (LeafRegionConstraint<I>, S);
+    type IntoIter = <&'a SmallVec<[(LeafRegionConstraint<I>, S); 1]> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&self.0).into_iter()
+    }
+}
+
+impl<I: Interner, S: Clone + std::fmt::Debug> Deref for And<I, S> {
+    type Target = SmallVec<[(LeafRegionConstraint<I>, S); 1]>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive_where(Clone, Hash, PartialEq; I: Interner, S)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
 /// An `And` and an `Or` constraint both in canonical forms, with two additional constraints:
@@ -427,23 +545,20 @@ impl<I: Interner, S: Clone + std::hash::Hash + std::fmt::Debug + Eq> And<I, S> {
 ///
 /// This should be thought of as an AND consisting of a set of LEAF constraints as well
 /// as a single OR constraint.
-pub struct RegionConstraint<I: Interner, S: Clone + std::fmt::Debug = ()> {
+pub struct RegionConstraint<I: Interner, S: Clone + std::fmt::Debug = NoSpan> {
     pub and_constraint: And<I, S>,
     pub or_constraint: Or<I, S>,
 }
 
 impl<I: Interner> RegionConstraint<I> {
-    pub fn with_spans<S: Clone + std::fmt::Debug + Eq + std::hash::Hash>(
-        self,
-        span: S,
-    ) -> RegionConstraint<I, S> {
+    pub fn with_spans<S: ConstraintSpan>(self, span: S) -> RegionConstraint<I, S> {
         RegionConstraint {
             and_constraint: self.and_constraint.with_spans(span.clone()),
             or_constraint: self.or_constraint.with_spans(span.clone()),
         }
     }
 }
-impl<I: Interner, S: Clone + std::fmt::Debug + Eq + std::hash::Hash> RegionConstraint<I, S> {
+impl<I: Interner, S: ConstraintSpan> RegionConstraint<I, S> {
     pub fn new_from_or(or: Or<I, S>) -> Self {
         let Some(fst) = or.0.get(0).clone() else {
             return RegionConstraint::new_false();
@@ -451,19 +566,14 @@ impl<I: Interner, S: Clone + std::fmt::Debug + Eq + std::hash::Hash> RegionConst
         let mut and_constraint = fst.0.to_vec();
 
         for and in or.0.split_first().unwrap().1 {
-            and_constraint.retain(|c| {
-                and.0.iter().any(|c2| c.clone().without_span() == c2.clone().without_span())
-            });
+            and_constraint.retain(|(c, _)| and.0.iter().any(|(c2, _)| c == c2));
         }
         let and_constraint = And::new(and_constraint);
 
         let or_constraint = Or::new(or.0.into_iter().map(|and| {
-            And::new(and.0.into_iter().filter(|c| {
-                and_constraint
-                    .0
-                    .iter()
-                    .all(|s_c| c.clone().without_span() != s_c.clone().without_span())
-            }))
+            And::new(
+                and.0.into_iter().filter(|(c, _)| and_constraint.0.iter().all(|(s_c, _)| c != s_c)),
+            )
         }));
 
         Self {
@@ -510,13 +620,13 @@ impl<I: Interner, S: Clone + std::fmt::Debug + Eq + std::hash::Hash> RegionConst
 
     pub fn new_ambig(span: S) -> Self {
         Self {
-            and_constraint: And::new([LeafRegionConstraint::Ambiguity(span)]),
+            and_constraint: And::new([(LeafRegionConstraint::Ambiguity, span)]),
             or_constraint: Or::new_true(),
         }
     }
 
     pub fn is_ambig(&self) -> bool {
-        if let [c] = &*self.and_constraint.0
+        if let [(c, _)] = &*self.and_constraint.0
             && c.is_ambig()
             && self.or_constraint.is_true()
         {
@@ -533,14 +643,46 @@ impl<I: Interner, S: Clone + std::fmt::Debug + Eq + std::hash::Hash> RegionConst
         }
     }
 
-    pub fn new_leaf(l: LeafRegionConstraint<I, S>) -> Self {
-        RegionConstraint { and_constraint: And::new([l]), or_constraint: Or::new_true() }
+    pub fn new_leaf(l: LeafRegionConstraint<I>, s: S) -> Self {
+        RegionConstraint { and_constraint: And::new([(l, s)]), or_constraint: Or::new_true() }
     }
 }
 
-impl<I: Interner, S: Clone + std::fmt::Debug> LeafRegionConstraint<I, S> {
+impl<I: Interner, S: Clone + std::fmt::Debug> std::fmt::Debug for RegionConstraint<I, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let [single_or] = &*self.or_constraint.0
+            && single_or.0.is_empty()
+        {
+            self.and_constraint.fmt(f)
+        } else if self.and_constraint.0.is_empty() {
+            self.or_constraint.fmt(f)
+        } else {
+            f.write_str("and ")?;
+            f.debug_set().entries(&self.and_constraint.0).entry(&self.or_constraint).finish()
+        }
+    }
+}
+
+impl<I: Interner> LeafRegionConstraint<I> {
     pub fn is_ambig(&self) -> bool {
-        matches!(self, Self::Ambiguity(_))
+        matches!(self, Self::Ambiguity)
+    }
+    fn debug_assert_anon_bound_vars(&self) {
+        if let AliasTyOutlivesViaEnv(binder) = self {
+            for kind in binder.bound_vars().iter() {
+                match kind {
+                    BoundVariableKind::Ty(BoundTyKind::Anon)
+                    | BoundVariableKind::Region(BoundRegionKind::Anon)
+                    | BoundVariableKind::Const => {}
+                    BoundVariableKind::Ty(BoundTyKind::Param(_))
+                    | BoundVariableKind::Region(
+                        BoundRegionKind::Named(_)
+                        | BoundRegionKind::NamedForPrinting(_)
+                        | BoundRegionKind::ClosureEnv,
+                    ) => debug_assert!(false),
+                }
+            }
+        }
     }
 }
 
@@ -565,6 +707,7 @@ pub fn eagerly_handle_placeholders_in_universe<Infcx: InferCtxtLike<Interner = I
 ) -> RegionConstraint<I> {
     assert!(u > UniverseIndex::ROOT, "eagerly handle placeholders called for root universe");
 
+    let constraint = infcx.deeply_resolve_via_unification_table(constraint);
     let assumptions = infcx.get_placeholder_assumptions(u);
 
     // 1. rewrite type outlives constraints involving things from `u` into either region constraints
@@ -610,12 +753,12 @@ fn compute_new_region_constraints<Infcx: InferCtxtLike<Interner = I>, I: Interne
                            regions: &mut IndexSet<_>,
                            constraints: &mut Vec<_>,
                            and: &And<I>| {
-        for c in &and.0 {
+        for (c, NoSpan) in &and.0 {
             match c {
-                Ambiguity(()) | PlaceholderTyOutlives(..) | AliasTyOutlivesViaEnv(..) => {
-                    constraints.push(c.clone())
+                Ambiguity | PlaceholderTyOutlives(..) | AliasTyOutlivesViaEnv(..) => {
+                    constraints.push((c.clone(), NoSpan))
                 }
-                RegionOutlives(r1, r2, ()) => {
+                RegionOutlives(r1, r2) => {
                     regions.insert(*r1);
                     regions.insert(*r2);
                     builder.add(*r2, *r1);
@@ -657,7 +800,7 @@ fn compute_new_region_constraints<Infcx: InferCtxtLike<Interner = I>, I: Interne
                 };
 
                 if is_placeholder_like(r) && is_placeholder_like(ub) {
-                    constraints.push(RegionOutlives(ub, r, ()));
+                    constraints.push((RegionOutlives(ub, r), NoSpan));
                 }
             }
         }
@@ -714,18 +857,18 @@ fn pull_region_outlives_constraints_out_of_universe<
 
     let pull_and = |and: And<I>| {
         let mut pulled_constraints = Vec::new();
-        for c in and.0 {
+        for (c, span) in and.0 {
             match c {
-                Ambiguity(()) | PlaceholderTyOutlives(..) | AliasTyOutlivesViaEnv(..) => {
+                Ambiguity | PlaceholderTyOutlives(..) | AliasTyOutlivesViaEnv(..) => {
                     assert!(max_universe(infcx, c.clone()) < u);
-                    pulled_constraints.push(Or::new_leaf(c.clone()));
+                    pulled_constraints.push(Or::new_leaf(c, span));
                 }
-                RegionOutlives(region_1, region_2, ()) => {
+                RegionOutlives(region_1, region_2) => {
                     let region_1_u = max_universe(infcx, region_1);
                     let region_2_u = max_universe(infcx, region_2);
 
                     if region_1_u != u && region_2_u != u {
-                        pulled_constraints.push(Or::new_leaf(c));
+                        pulled_constraints.push(Or::new_leaf(c, span));
                         continue;
                     }
 
@@ -751,7 +894,7 @@ fn pull_region_outlives_constraints_out_of_universe<
                             // As long as any region outlived by `region_1` outlives any region region which
                             // `region_2` outlives, we know that `region_1: region_2` holds. In other words,
                             // there exists some set of 4 regions for which `'r1: 'i1` `'i1: 'i2` `'i2: 'r2`
-                            candidates.push(RegionOutlives(ub, lb, ()));
+                            candidates.push((RegionOutlives(ub, lb), NoSpan));
                         }
                     }
 
@@ -772,6 +915,12 @@ fn pull_region_outlives_constraints_out_of_universe<
     RegionConstraint::new_from_or(Or::build_and(and_constraint, or_constraint))
 }
 
+#[derive_where(Debug; I: Interner, S)]
+pub struct RootDestructuredConstraints<I: Interner, S: Clone + std::fmt::Debug> {
+    pub constraint: RegionConstraint<I, S>,
+    pub failing_leafs: Vec<(LeafRegionConstraint<I>, S)>,
+}
+
 /// Converts type outlives constraints into region outlives constraints. This assumes the *complete* set of
 /// assumptions are known. This should not be called until the end of type checking.
 ///
@@ -780,38 +929,46 @@ fn pull_region_outlives_constraints_out_of_universe<
 pub fn destructure_type_outlives_constraints_in_root<
     Infcx: InferCtxtLike<Interner = I>,
     I: Interner,
-    S: Clone + std::fmt::Debug + Eq + std::hash::Hash,
+    S: ConstraintSpan,
 >(
     infcx: &Infcx,
     constraint: RegionConstraint<I, S>,
     assumptions: &Assumptions<I>,
-) -> RegionConstraint<I, S> {
+) -> RootDestructuredConstraints<I, S> {
     use LeafRegionConstraint::*;
 
-    let destructure_and = |and: &And<I, S>| {
+    let mut failing_leafs: Vec<(LeafRegionConstraint<I>, S)> = vec![];
+    let mut destructure_and = |and: &And<I, S>| {
         debug!("rewriting and: {:?}", and);
         let mut destructured_constraints = Vec::new();
-        for c in &and.0 {
+        for (c, span) in &and.0 {
             match c {
-                Ambiguity(_) | RegionOutlives(..) => {
-                    destructured_constraints.push(Or::new_leaf(c.clone()))
+                Ambiguity | RegionOutlives(..) => {
+                    destructured_constraints.push(Or::new_leaf(c.clone(), span.clone()))
                 }
-                PlaceholderTyOutlives(ty, r, span) => destructured_constraints.push(Or::new(
-                    regions_outlived_by_placeholder(*ty, assumptions, infcx.cx()).map(
-                        move |assumption_r| {
-                            And::new([RegionOutlives(assumption_r, *r, span.clone())])
-                        },
-                    ),
-                )),
-                AliasTyOutlivesViaEnv(bound_outlives, span) => {
-                    destructured_constraints.push(
-                        alias_outlives_candidates_from_assumptions(
-                            infcx,
-                            *bound_outlives,
-                            assumptions,
-                        )
-                        .with_spans(span.clone()),
-                    );
+                PlaceholderTyOutlives(ty, r) => {
+                    let contents =
+                        Or::new(regions_outlived_by_placeholder(*ty, assumptions, infcx.cx()).map(
+                            move |assumption_r| {
+                                And::new([(RegionOutlives(assumption_r, *r), span.clone())])
+                            },
+                        ));
+                    if contents.is_false() {
+                        failing_leafs.push((c.clone(), span.clone()));
+                    }
+                    destructured_constraints.push(contents)
+                }
+                AliasTyOutlivesViaEnv(bound_outlives) => {
+                    let content = alias_outlives_candidates_from_assumptions(
+                        infcx,
+                        *bound_outlives,
+                        assumptions,
+                    )
+                    .with_spans(span.clone());
+                    if content.is_false() {
+                        failing_leafs.push((c.clone(), span.clone()));
+                    }
+                    destructured_constraints.push(content);
                 }
             }
         }
@@ -830,7 +987,10 @@ pub fn destructure_type_outlives_constraints_in_root<
         .into_iter()
         .fold(Or::new_false(), |acc, c| Or::build_or(acc, destructure_and(&c)));
 
-    RegionConstraint::new_from_or(Or::build_and(and_constraint, or_constraint))
+    RootDestructuredConstraints {
+        constraint: RegionConstraint::new_from_or(Or::build_and(and_constraint, or_constraint)),
+        failing_leafs,
+    }
 }
 
 /// Converts type outlives constraints into either region outlives constraints, or type outlives
@@ -864,13 +1024,15 @@ fn rewrite_type_outlives_constraints_in_universe_for_eager_placeholder_handling<
 
     let rewrite_and = |and: And<I>| {
         let mut rewritten_constraints = Vec::new();
-        for c in and.0 {
+        for (c, NoSpan) in and.0 {
             match c {
-                Ambiguity(()) | RegionOutlives(..) => rewritten_constraints.push(Or::new_leaf(c)),
-                PlaceholderTyOutlives(ty, region, ()) => {
+                Ambiguity | RegionOutlives(..) => {
+                    rewritten_constraints.push(Or::new_leaf(c, NoSpan))
+                }
+                PlaceholderTyOutlives(ty, region) => {
                     rewritten_constraints.push(rewrite_placeholder_ty_outlives_constraints_in_universe_for_eager_placeholder_handling(infcx, ty, region, u, assumptions));
                 }
-                AliasTyOutlivesViaEnv(bound_outlives, ()) => {
+                AliasTyOutlivesViaEnv(bound_outlives) => {
                     rewritten_constraints.push(rewrite_alias_ty_outlives_constraints_in_universe_for_eager_placeholder_handling(infcx, bound_outlives, u, assumptions));
                 }
             }
@@ -905,7 +1067,7 @@ fn rewrite_placeholder_ty_outlives_constraints_in_universe_for_eager_placeholder
     let region_u = max_universe(infcx, region);
 
     if region_u != u && ty_u != u {
-        return Or::new_leaf(PlaceholderTyOutlives(ty, region, ()));
+        return Or::new_leaf(PlaceholderTyOutlives(ty, region), NoSpan);
     }
 
     let mut candidates = vec![];
@@ -914,7 +1076,7 @@ fn rewrite_placeholder_ty_outlives_constraints_in_universe_for_eager_placeholder
     // smaller universe
     candidates.extend(
         regions_outlived_by_placeholder(ty, assumptions, infcx.cx())
-            .map(move |assumption_r| RegionOutlives(assumption_r, region, ())),
+            .map(move |assumption_r| RegionOutlives(assumption_r, region)),
     );
 
     // We can express `!T: 'region` as `!T: 'r` where `'r: 'region`. This is only necessary
@@ -924,11 +1086,11 @@ fn rewrite_placeholder_ty_outlives_constraints_in_universe_for_eager_placeholder
         candidates.extend(
             regions_outliving::<I>(region, assumptions, infcx.cx())
                 .filter(|r| max_universe(infcx, *r) < u)
-                .map(|r| PlaceholderTyOutlives(ty, r, ())),
+                .map(|r| PlaceholderTyOutlives(ty, r)),
         );
     }
 
-    Or::new(candidates.into_iter().map(|c| And::new([c])))
+    Or::new(candidates.into_iter().map(|c| And::new([(c, NoSpan)])))
 }
 
 #[instrument(level = "debug", skip(infcx), ret)]
@@ -944,7 +1106,7 @@ fn rewrite_alias_ty_outlives_constraints_in_universe_for_eager_placeholder_handl
     use LeafRegionConstraint::*;
 
     if max_universe(infcx, bound_outlives) != u {
-        return Or::new_leaf(AliasTyOutlivesViaEnv(bound_outlives, ()));
+        return Or::new_leaf(AliasTyOutlivesViaEnv(bound_outlives), NoSpan);
     }
 
     let mut candidates = Vec::new();
@@ -964,16 +1126,17 @@ fn rewrite_alias_ty_outlives_constraints_in_universe_for_eager_placeholder_handl
     let higher_ranked_candidate_for_outlived_region = |region| {
         let bound_outlives = bound_outlives.map_bound(|(alias, _)| (alias, region));
 
-        let mut replacer = PlaceholderReplacer {
-            cx: infcx.cx(),
-            existing_var_count: bound_outlives.bound_vars().len(),
-            bound_vars: IndexMap::default(),
+        let mut replacer = MakeHigherRankederer {
+            cx: infcx,
+            preexisting_var_count: bound_outlives.bound_vars().len(),
+            regions: IndexMap::default(),
             universe: u,
             current_index: DebruijnIndex::ZERO,
         };
         let escaping_outlives = bound_outlives.skip_binder().fold_with(&mut replacer);
-        let bound_vars = bound_outlives.bound_vars().iter().chain(
-            core::mem::take(&mut replacer.bound_vars)
+        let bound_vars = bound_outlives.bound_vars();
+        let bound_vars = bound_vars.iter().chain(
+            core::mem::take(&mut replacer.regions)
                 .into_iter()
                 .map(|(_, bound_region)| BoundVariableKind::Region(bound_region.kind)),
         );
@@ -982,15 +1145,15 @@ fn rewrite_alias_ty_outlives_constraints_in_universe_for_eager_placeholder_handl
             I::BoundVarKinds::from_vars(infcx.cx(), bound_vars),
         );
 
-        // `PlaceholderReplacer` only folds regions. A non-lifetime binder can leave
+        // `MakeHigherRankederer` only folds regions. A non-lifetime binder can leave
         // a placeholder type in `u`, so this type-outlives constraint cannot be
         // handled by the region-outlives-only eager placeholder machinery.
         if max_universe(infcx, bound_outlives) == u {
-            return Or::new_ambig(());
+            return Or::new_ambig(NoSpan);
         }
 
         debug!("higher ranked candidate: {bound_outlives:?}");
-        Or::new_leaf(AliasTyOutlivesViaEnv(bound_outlives, ()))
+        Or::new_leaf(AliasTyOutlivesViaEnv(bound_outlives), NoSpan)
     };
 
     // We elaborate something like `Alias<'a_u2>: 'b_u2` into alias outlives involving each
@@ -1022,11 +1185,11 @@ fn rewrite_alias_ty_outlives_constraints_in_universe_for_eager_placeholder_handl
     // let's be conservative and not let alias outlives' cause NoSolution
     // in coherence
     match infcx.typing_mode_raw() {
-        TypingMode::Coherence => candidates.push(Or::new_ambig(())),
+        TypingMode::Coherence => candidates.push(Or::new_ambig(NoSpan)),
         TypingMode::Typeck { .. }
         | TypingMode::Reflection
         | TypingMode::ErasedNotCoherence { .. }
-        | TypingMode::PostTypeckUntilBorrowck { .. }
+        | TypingMode::PostTypeckThroughBorrowck { .. }
         | TypingMode::PostBorrowck { .. }
         | TypingMode::PostAnalysis
         | TypingMode::Codegen => (),
@@ -1078,30 +1241,53 @@ pub fn regions_outlived_by_placeholder<I: Interner>(
     })
 }
 
-pub struct PlaceholderReplacer<I: Interner> {
-    cx: I,
-    existing_var_count: usize,
-    bound_vars: IndexMap<BoundVar, BoundRegion<I>>,
+pub struct MakeHigherRankederer<'a, I: Interner, Infcx: InferCtxtLike<Interner = I>> {
+    cx: &'a Infcx,
+    preexisting_var_count: usize,
+    regions: IndexMap<Region<I>, BoundRegion<I>>,
     universe: UniverseIndex,
     current_index: DebruijnIndex,
 }
 
-impl<I: Interner> TypeFolder<I> for PlaceholderReplacer<I> {
+impl<'a, I: Interner, Infcx: InferCtxtLike<Interner = I>> MakeHigherRankederer<'a, I, Infcx> {
+    fn existing_var_count(&self) -> usize {
+        self.preexisting_var_count + self.regions.len()
+    }
+}
+
+impl<'a, I: Interner, Infcx: InferCtxtLike<Interner = I>> TypeFolder<I>
+    for MakeHigherRankederer<'a, I, Infcx>
+{
     fn cx(&self) -> I {
-        self.cx
+        self.cx.cx()
     }
 
     fn fold_region(&mut self, r: Region<I>) -> Region<I> {
+        let cx = self.cx();
+
         match r.kind() {
             RegionKind::RePlaceholder(p) if p.universe == self.universe => {
-                let bound_vars_len = self.bound_vars.len();
-                let mapped_var = self.bound_vars.entry(p.bound.var).or_insert(BoundRegion {
-                    var: BoundVar::from_usize(self.existing_var_count + bound_vars_len),
-                    kind: p.bound.kind,
+                let existing_var_count = self.existing_var_count();
+
+                let mapped_var = self.regions.entry(r).or_insert(BoundRegion {
+                    var: BoundVar::from_usize(existing_var_count),
+                    kind: BoundRegionKind::Anon,
                 });
-                Region::new_bound(self.cx, self.current_index, *mapped_var)
+                Region::new_bound(cx, self.current_index, *mapped_var)
             }
-            // FIXME(-Zassumptions-on-binders): We should be handling region variables here somehow
+            RegionKind::ReVar(inf) => {
+                let u = self.cx.universe_of_region(inf).unwrap();
+                if u == self.universe {
+                    let existing_var_count = self.existing_var_count();
+                    let mapped_var = self.regions.entry(r).or_insert(BoundRegion {
+                        var: BoundVar::from_usize(existing_var_count),
+                        kind: BoundRegionKind::Anon,
+                    });
+                    Region::new_bound(cx, self.current_index, *mapped_var)
+                } else {
+                    r
+                }
+            }
             _ => r,
         }
     }
@@ -1135,16 +1321,18 @@ fn alias_outlives_candidates_from_assumptions<Infcx: InferCtxtLike<Interner = I>
 
             let mut relation = HigherRankedAliasMatcher {
                 infcx,
-                region_constraints: vec![LeafRegionConstraint::RegionOutlives(r2, r, ())],
+                region_constraints: vec![LeafRegionConstraint::RegionOutlives(r2, r)],
             };
 
             // FIXME(#155345): Both sides should be rigid in the future.
             // Currently we can't guarantee that.
             if let Ok(_) = relation.relate(
-                alias.to_ty(infcx.cx(), IsRigid::No),
+                set_aliases_to_non_rigid(infcx.cx(), alias.to_ty(infcx.cx(), IsRigid::No))
+                    .skip_norm_wip(),
                 set_aliases_to_non_rigid(infcx.cx(), alias2).skip_norm_wip(),
             ) {
-                candidates.push(And::new(relation.region_constraints));
+                candidates
+                    .push(And::new(relation.region_constraints.into_iter().map(|c| (c, NoSpan))));
             }
         }
     });
@@ -1207,8 +1395,8 @@ impl<'a, Infcx: InferCtxtLike<Interner = I>, I: Interner> TypeRelation<I>
 
     fn regions(&mut self, a: Region<I>, b: Region<I>) -> RelateResult<I, Region<I>> {
         if a != b {
-            self.region_constraints.push(LeafRegionConstraint::RegionOutlives(a, b, ()));
-            self.region_constraints.push(LeafRegionConstraint::RegionOutlives(b, a, ()));
+            self.region_constraints.push(LeafRegionConstraint::RegionOutlives(a, b));
+            self.region_constraints.push(LeafRegionConstraint::RegionOutlives(b, a));
         }
         Ok(a)
     }

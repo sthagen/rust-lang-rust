@@ -2,21 +2,42 @@
 // https://github.com/jckarter/clay/blob/db0bd2702ab0b6e48965cd85f8859bbd5f60e48e/compiler/externals.cpp
 
 use rustc_abi::{
-    BackendRepr, HasDataLayout, Primitive, Reg, RegKind, Size, TyAbiInterface, TyAndLayout,
-    Variants,
+    BackendRepr, CanonAbi, Float, HasDataLayout, Primitive, Reg, RegKind, Size, TyAbiInterface,
+    TyAndLayout, Variants,
 };
 
-use crate::callconv::{ArgAbi, CastTarget, FnAbi};
+use crate::callconv::{ArgAbi, CastTarget, ComputeCallConv};
 use crate::spec::HasTargetSpec;
 
 /// Classification of "eightbyte" components.
-// N.B., the order of the variants is from general to specific,
-// such that `unify(a, b)` is the "smaller" of `a` and `b`.
+///
+/// N.B., the order of the variants is from general to specific,
+/// such that `merge(a, b)` is the "smaller" of `a` and `b`, unless it is an error.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Class {
     Int,
     Sse,
     SseUp,
+    X87,
+    X87Up,
+}
+
+impl Class {
+    fn upper_half(self) -> Class {
+        match self {
+            Class::Sse | Class::SseUp => Class::SseUp,
+            Class::X87 | Class::X87Up => Class::X87Up,
+            Class::Int => Class::Int,
+        }
+    }
+
+    fn merge(self, other: Self) -> Result<Self, Memory> {
+        match (self, other) {
+            (Class::X87 | Class::X87Up, Class::Sse | Class::SseUp) => Err(Memory),
+            (Class::Sse | Class::SseUp, Class::X87 | Class::X87Up) => Err(Memory),
+            _ => Ok(Ord::min(self, other)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +65,7 @@ where
         Ty: TyAbiInterface<'a, C> + Copy,
         C: HasDataLayout,
     {
-        if !off.is_aligned(layout.align.abi) {
+        if !off.is_aligned(layout.align) {
             if !layout.is_zst() {
                 return Err(Memory);
             }
@@ -53,7 +74,8 @@ where
 
         let mut c = match layout.backend_repr {
             BackendRepr::Scalar(scalar) => match scalar.primitive() {
-                Primitive::Int(..) | Primitive::Pointer(_) => Class::Int,
+                Primitive::Bool | Primitive::Int(..) | Primitive::Pointer(_) => Class::Int,
+                Primitive::Float(Float::X87F80) => Class::X87,
                 Primitive::Float(_) => Class::Sse,
             },
 
@@ -85,13 +107,13 @@ where
         let first = (off.bytes() / 8) as usize;
         let last = ((off.bytes() + layout.size.bytes() - 1) / 8) as usize;
         for cls in &mut cls[first..=last] {
-            *cls = Some(cls.map_or(c, |old| old.min(c)));
+            *cls = match cls {
+                Some(old) => Some(Class::merge(*old, c)?),
+                None => Some(c),
+            };
 
-            // Everything after the first Sse "eightbyte"
-            // component is the upper half of a register.
-            if c == Class::Sse {
-                c = Class::SseUp;
-            }
+            // Everything after the first "eightbyte" component is the upper half of a register.
+            c = c.upper_half();
         }
 
         Ok(())
@@ -127,6 +149,17 @@ where
         }
     }
 
+    // If X87UP is not preceded by X87, the whole argument is passed in memory.
+    if let [Some(Class::X87Up), ..] = cls {
+        return Err(Memory);
+    }
+
+    for [prev, curr] in cls[..n].array_windows() {
+        if *curr == Some(Class::X87Up) && *prev != Some(Class::X87) {
+            return Err(Memory);
+        }
+    }
+
     Ok(cls)
 }
 
@@ -153,6 +186,13 @@ fn reg_component(cls: &[Option<Class>], i: &mut usize, size: Size) -> Option<Reg
                 Reg::opaque_vector(Size::from_bytes(8) * (vec_len as u64))
             })
         }
+        Class::X87 => {
+            let consumed =
+                1 + cls[*i + 1..].iter().take_while(|&&c| c == Some(Class::X87Up)).count();
+            assert_eq!(consumed, 2);
+            *i += consumed;
+            Some(Reg::x87_f80())
+        }
         c => unreachable!("reg_component: unhandled class {:?}", c),
     }
 }
@@ -174,29 +214,50 @@ fn cast_target(cls: &[Option<Class>], size: Size) -> CastTarget {
 const MAX_INT_REGS: usize = 6; // RDI, RSI, RDX, RCX, R8, R9
 const MAX_SSE_REGS: usize = 8; // XMM0-7
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
-where
-    Ty: TyAbiInterface<'a, C> + Copy,
-    C: HasDataLayout + HasTargetSpec,
-{
-    let mut int_regs = MAX_INT_REGS;
-    let mut sse_regs = MAX_SSE_REGS;
+pub(crate) struct X86_64CallConv {
+    int_regs: usize,
+    sse_regs: usize,
+}
 
-    let mut x86_64_arg_or_ret = |arg: &mut ArgAbi<'a, Ty>, is_arg: bool| {
+impl X86_64CallConv {
+    fn x86_64_arg_or_ret<'a, Ty, C>(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, is_arg: bool)
+    where
+        Ty: TyAbiInterface<'a, C> + Copy,
+        C: HasDataLayout + HasTargetSpec,
+    {
         if !arg.layout.is_sized() {
             // FIXME: Update int_regs?
             // Not touching this...
             return;
         }
         if is_arg && arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
-            int_regs = int_regs.saturating_sub(1);
+            self.int_regs = self.int_regs.saturating_sub(1);
             arg.make_indirect();
+            return;
+        }
+        if is_arg && arg.layout.is_x87_f80(cx) {
+            // This branch and cast are not technically required, but it makes the IR more readable.
+            arg.cast_to(Reg::x87_f80());
+            return;
+        }
+        if !is_arg && arg.layout.complex_float(cx) == Some(Float::X87F80) {
+            // Return in registers.
+            //
+            // NOTE: an x87_f80 register is only 10 bytes wide. For the size of the CastTarget
+            // to be correct, we need the second component to start at 12/16 bytes into the
+            // value.
+            let offset = Size::from_bytes(arg.layout.size.bytes() / 2);
+            arg.cast_to(CastTarget::offset_pair(Reg::x87_f80(), offset, Reg::x87_f80()));
             return;
         }
         let mut cls_or_mem = classify_arg(cx, arg);
 
-        if is_arg {
-            if let Ok(cls) = cls_or_mem {
+        if is_arg && let Ok(cls) = cls_or_mem {
+            if cls.contains(&Some(Class::X87)) {
+                // An argument of class X87 is always passed in memory.
+                std::assert_matches!(cls, [Some(Class::X87), Some(Class::X87Up), ..]);
+                cls_or_mem = Err(Memory);
+            } else {
                 let mut needed_int = 0;
                 let mut needed_sse = 0;
                 for c in cls {
@@ -206,10 +267,11 @@ where
                         _ => {}
                     }
                 }
-                match (int_regs.checked_sub(needed_int), sse_regs.checked_sub(needed_sse)) {
+                match (self.int_regs.checked_sub(needed_int), self.sse_regs.checked_sub(needed_sse))
+                {
                     (Some(left_int), Some(left_sse)) => {
-                        int_regs = left_int;
-                        sse_regs = left_sse;
+                        self.int_regs = left_int;
+                        self.sse_regs = left_sse;
                     }
                     _ => {
                         // Not enough registers for this argument, so it will be
@@ -235,8 +297,8 @@ where
                     arg.make_indirect();
                     // NOTE(eddyb) return is handled first, so no registers
                     // should've been used yet.
-                    assert_eq!(int_regs, MAX_INT_REGS);
-                    int_regs -= 1;
+                    assert_eq!(self.int_regs, MAX_INT_REGS);
+                    self.int_regs -= 1;
                 }
             }
             Ok(ref cls) => {
@@ -254,16 +316,23 @@ where
                 }
             }
         }
-    };
+    }
+}
 
-    if !fn_abi.ret.is_ignore() {
-        x86_64_arg_or_ret(&mut fn_abi.ret, false);
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for X86_64CallConv
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout + HasTargetSpec,
+{
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self { int_regs: MAX_INT_REGS, sse_regs: MAX_SSE_REGS }
     }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
-        }
-        x86_64_arg_or_ret(arg, true);
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        self.x86_64_arg_or_ret(cx, ret, false);
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        self.x86_64_arg_or_ret(cx, arg, true);
     }
 }

@@ -1,6 +1,4 @@
 #![feature(pattern_types, rustc_attrs)]
-#![feature(pattern_type_macro)]
-#![allow(incomplete_features)]
 
 //! check that pattern types don't have an `Add` impl.
 
@@ -11,5 +9,5 @@ type Z = Option<pattern_type!(u32 is 1..)>;
 
 fn main() {
     let x: Y = unsafe { std::mem::transmute(42_u32) };
-    let x = x + 1_u32; //~ ERROR cannot add `u32` to `pattern_type!(u32 is 1..)`
+    let x = x + 1_u32; //~ ERROR: cannot add `u32` to `pattern_type!(u32 is 1..)`
 }

@@ -103,8 +103,11 @@
 # Whether to build Enzyme as AutoDiff backend.
 #llvm.enzyme = false
 
-# Whether to build LLVM with support for it's gpu offload runtime.
+# Whether to build LLVM with support for its gpu offload runtime.
 #llvm.offload = false
+
+# Whether to build TPDE as an experimental alternative LLVM backend.
+#llvm.tpde = false
 
 # Absolute path to the directory containing ClangConfig.cmake
 #llvm.offload-clang-dir = ""
@@ -182,7 +185,7 @@
 # Whether to enable llvm compilation warnings.
 #llvm.enable-warnings = false
 
-# Custom CMake defines to set when building LLVM.
+# Custom CMake defines to set when building LLVM and LLD.
 #llvm.build-config = {}
 
 # =============================================================================
@@ -471,9 +474,13 @@
 # linked or not.
 #build.cargo-native-static = false
 
-# Run the build with low priority, by setting the process group's "nice" value
-# to +10 on Unix platforms, and by using a "low priority" job object on Windows.
-#build.low-priority = false
+# Run the build with low priority, by setting the process's "nice" value to +10
+# on Unix platforms, and by using a "low priority" job object on Windows.
+# This will improve the responsiveness of foreground tasks and will not slow the
+# build down unless there are competing CPU-saturating jobs, so there is
+# typically no reason to opt out of this behavior. See the discussion in
+# https://github.com/rust-lang/rust/pull/165707 for more details.
+#build.low-priority = true
 
 # Arguments passed to the `./configure` script, used during distcheck. You
 # probably won't fill this in but rather it's filled in by the `./configure`
@@ -782,8 +789,7 @@
 # Indicates whether stack protectors should be used
 # via the unstable option `-Zstack-protector`.
 #
-# Valid options are : `none`(default),`basic`,`strong`, or `all`.
-# `strong` and `basic` options may be buggy and are not recommended, see rust-lang/rust#114903.
+# Valid options are : `none`(default), `strong`, or `all`.
 #rust.stack-protector = "none"
 
 # Prints each test name as it is executed, to help debug issues in the test harness itself.
@@ -842,7 +848,7 @@
 # sysroot.
 #rust.llvm-tools = true
 
-# Indicates whether the `self-contained` llvm-bitcode-linker, will be made available
+# Indicates whether the `self-contained` llvm-bitcode-linker will be made available
 # in the sysroot. It is required for running nvptx tests.
 #rust.llvm-bitcode-linker = false
 
@@ -956,6 +962,12 @@
 # want to enable this right now.
 #rust.wasm-proc-macros = false
 
+# Enables wasm targets to be built with `-Cpanic=unwind` by default instead of
+# the current `-Cpanic=abort`. This is currently used in testing the Rust
+# compiler itself and is only intended for local development/testing at this
+# time.
+#rust.wasm-panic-unwind-default = false
+
 # =============================================================================
 # Distribution options
 #
@@ -1043,6 +1055,19 @@
 # Instrument the Cranelift codegen backend, so that when executed, it will gather profiles
 # to this path.
 #pgo.cranelift.generate = "/tmp/profiles/foo.profraw"
+
+# =============================================================================
+# Rustc-perf options
+#
+# Configure how rustc-perf, accessible through `./x perf`, behaves
+# =============================================================================
+
+# Use a local checkout of `rustc-perf` at the specified path, rather than the submodule in `src/tools/rustc-perf`
+# perf.rustc-perf-path = "/path/to/local/rustc-perf"
+# The amount of jobs to use to prepare benchmarks.
+# Setting this to higher than 1 makes all preparation happen at the start, rather than just before the benchmark.
+# This causes a few gigabytes of higher peak memory usage.
+# perf.prepare-jobs = 1
 
 # =============================================================================
 # Options for specific targets
@@ -1172,6 +1197,11 @@
 # section and move this field there (or equivalent for the target being built).
 #wasi-root = <none> (path)
 
+# This path points to the directory holding QTEE's self-contained linker inputs,
+# which are shipped out of tree. Required as they specify QTEE's runtime / startup
+# procedures, along with a common lib available to all QTEE TA's.
+#qtee-libdir = <none> (path)
+
 # Used in testing for configuring where the QEMU images are located, you
 # probably don't want to use this.
 #qemu-rootfs = <none> (path)
@@ -1226,4 +1256,5 @@
 # Currently, the following targets automatically opt into the self-contained LLD linker, unless you
 # pass `off`:
 # - x86_64-unknown-linux-gnu
+# - loongarch64-unknown-linux-gnu
 #default-linker-linux-override = "off" (for most targets)

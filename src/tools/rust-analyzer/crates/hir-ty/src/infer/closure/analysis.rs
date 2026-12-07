@@ -30,7 +30,7 @@
 //! then mean that all later passes would have to check for these figments
 //! and report an error, and it just seems like more mess in the end.)
 
-use std::{iter, mem};
+use std::{cmp, iter, mem};
 
 use hir_def::{
     expr_store::ExpressionStore,
@@ -39,11 +39,12 @@ use hir_def::{
         Pat, PatId, Statement,
     },
     resolver::ValueNs,
+    upvars::{Upvars, UpvarsRef},
 };
 use macros::{TypeFoldable, TypeVisitable};
 use rustc_abi::ExternAbi;
 use rustc_ast_ir::Mutability;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 use rustc_type_ir::{
     BoundVar, ClosureKind,
     inherent::{AdtDef as _, GenericArgs as _, IntoKind as _, Ty as _},
@@ -53,7 +54,7 @@ use span::Edition;
 use tracing::{debug, instrument};
 
 use crate::{
-    Span,
+    Span, ThinFxHashMap,
     infer::{
         CaptureInfo, CaptureSourceStack, CapturedPlace, InferenceContext, UpvarCapture,
         closure::analysis::expr_use_visitor::{
@@ -65,7 +66,6 @@ use crate::{
         Binder, BoundRegion, BoundRegionKind, DbInterner, GenericArgs, Region, Ty, TyKind,
         abi::Safety, infer::traits::ObligationCause, normalize,
     },
-    upvars::{Upvars, UpvarsRef},
 };
 
 pub(crate) mod expr_use_visitor;
@@ -88,7 +88,7 @@ impl<'db> UpvarArgs<'db> {
     }
 }
 
-#[derive(Eq, Clone, PartialEq, Debug, Copy, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BorrowKind {
     /// Data must be immutable and is aliasable.
     Immutable,
@@ -196,8 +196,7 @@ type InferredCaptureInformation = Vec<(Place, CaptureInfo)>;
 
 impl<'db> InferenceContext<'db> {
     pub(crate) fn closure_analyze(&mut self) {
-        let upvars = crate::upvars::upvars_mentioned(self.db, self.store_owner)
-            .unwrap_or(const { &FxHashMap::with_hasher(FxBuildHasher) });
+        let upvars = hir_def::upvars::upvars_mentioned(self.db, self.store_owner);
         for root_expr in self.store.expr_roots() {
             self.analyze_closures_in_expr(root_expr, upvars);
         }
@@ -206,7 +205,11 @@ impl<'db> InferenceContext<'db> {
         assert!(self.deferred_call_resolutions.is_empty());
     }
 
-    fn analyze_closures_in_expr(&mut self, expr: ExprId, upvars: &'db FxHashMap<ExprId, Upvars>) {
+    fn analyze_closures_in_expr(
+        &mut self,
+        expr: ExprId,
+        upvars: &'db ThinFxHashMap<ExprId, Upvars>,
+    ) {
         self.store.walk_child_exprs(expr, |expr| self.analyze_closures_in_expr(expr, upvars));
 
         match &self.store[expr] {
@@ -1118,6 +1121,7 @@ fn should_reborrow_from_env_of_parent_coroutine_closure(
 
 /// Truncate the capture so that the place being borrowed is in accordance with RFC 1240,
 /// which states that it's unsafe to take a reference into a struct marked `repr(packed)`.
+#[must_use]
 fn restrict_repr_packed_field_ref_capture(
     mut place: Place,
     capture_info: &mut CaptureInfo,
@@ -1290,14 +1294,15 @@ impl<'db> euv::Delegate<'db> for InferBorrowKind {
 
 /// Rust doesn't permit moving fields out of a type that implements drop
 #[instrument(skip(fcx), ret, level = "debug")]
+#[must_use]
 fn restrict_precision_for_drop_types<'db>(
     fcx: &mut InferenceContext<'db>,
     mut place: Place,
     capture_info: &mut CaptureInfo,
 ) -> Place {
-    let is_copy_type = fcx.infcx().type_is_copy_modulo_regions(fcx.table.param_env, place.ty());
-
-    if let (false, UpvarCapture::ByValue) = (is_copy_type, capture_info.capture_kind) {
+    if capture_info.capture_kind == UpvarCapture::ByValue
+        && !fcx.infcx().type_is_copy_modulo_regions(fcx.table.param_env, place.ty())
+    {
         for i in 0..place.projections.len() {
             match place.ty_before_projection(i).kind() {
                 TyKind::Adt(def, _) if def.destructor(fcx.interner()).is_some() => {
@@ -1316,25 +1321,15 @@ fn restrict_precision_for_drop_types<'db>(
 /// - No projections are applied to raw pointers, since these require unsafe blocks. We capture
 ///   them completely.
 /// - No projections are applied on top of Union ADTs, since these require unsafe blocks.
+#[must_use]
 fn restrict_precision_for_unsafe(mut place: Place, capture_info: &mut CaptureInfo) -> Place {
-    if place.base_ty.as_ref().is_raw_ptr() {
-        truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, 0);
-    }
+    for i in 0..place.projections.len() {
+        let ty_before_projection = place.ty_before_projection(i);
 
-    if place.base_ty.as_ref().is_union() {
-        truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, 0);
-    }
-
-    for (i, proj) in place.projections.iter().enumerate() {
-        if proj.ty.as_ref().is_raw_ptr() {
-            // Don't apply any projections on top of a raw ptr.
-            truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, i + 1);
-            break;
-        }
-
-        if proj.ty.as_ref().is_union() {
-            // Don't capture precise fields of a union.
-            truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, i + 1);
+        // Don't apply deref projections on top of a raw ptr,
+        // and don't capture precise fields of a union.
+        if ty_before_projection.is_raw_ptr() || ty_before_projection.is_union() {
+            truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, i);
             break;
         }
     }
@@ -1348,6 +1343,7 @@ fn restrict_precision_for_unsafe(mut place: Place, capture_info: &mut CaptureInf
 ///
 /// Returns the truncated place and updated capture mode.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn restrict_capture_precision(place: Place, capture_info: &mut CaptureInfo) -> Place {
     let mut place = restrict_precision_for_unsafe(place, capture_info);
 
@@ -1356,17 +1352,14 @@ fn restrict_capture_precision(place: Place, capture_info: &mut CaptureInfo) -> P
         return place;
     }
 
-    for (i, proj) in place.projections.iter().enumerate() {
-        match proj.kind {
-            ProjectionKind::Index | ProjectionKind::Subslice => {
-                // Arrays are completely captured, so we drop Index and Subslice projections
-                truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, i);
-                return place;
-            }
-            ProjectionKind::Deref => {}
-            ProjectionKind::Field { .. } => {}
-            ProjectionKind::UnwrapUnsafeBinder => {}
-        }
+    // Arrays are completely captured, so we drop Index and Subslice projections
+    let first_index_or_subslice = place
+        .projections
+        .iter()
+        .position(|p| matches!(p.kind, ProjectionKind::Index | ProjectionKind::Subslice));
+
+    if let Some(i) = first_index_or_subslice {
+        truncate_place_to_len_and_update_capture_kind(&mut place, capture_info, i)
     }
 
     place
@@ -1374,6 +1367,7 @@ fn restrict_capture_precision(place: Place, capture_info: &mut CaptureInfo) -> P
 
 /// Truncate deref of any reference.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn adjust_for_move_closure(mut place: Place, capture_info: &mut CaptureInfo) -> Place {
     let first_deref = place.projections.iter().position(|proj| proj.kind == ProjectionKind::Deref);
 
@@ -1388,6 +1382,7 @@ fn adjust_for_move_closure(mut place: Place, capture_info: &mut CaptureInfo) -> 
 /// Adjust closure capture just that if taking ownership of data, only move data
 /// from enclosing stack frame.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn adjust_for_non_move_closure(mut place: Place, capture_info: &mut CaptureInfo) -> Place {
     let contains_deref =
         place.projections.iter().position(|proj| proj.kind == ProjectionKind::Deref);
@@ -1407,53 +1402,12 @@ fn adjust_for_non_move_closure(mut place: Place, capture_info: &mut CaptureInfo)
 
 /// At the end, `capture_info_a` will contain the selected info.
 fn determine_capture_info(capture_info_a: &mut CaptureInfo, capture_info_b: &mut CaptureInfo) {
-    // If the capture kind is equivalent then, we don't need to escalate and can compare the
-    // expressions.
-    let eq_capture_kind = match (capture_info_a.capture_kind, capture_info_b.capture_kind) {
-        (UpvarCapture::ByValue, UpvarCapture::ByValue) => true,
-        (UpvarCapture::ByUse, UpvarCapture::ByUse) => true,
-        (UpvarCapture::ByRef(ref_a), UpvarCapture::ByRef(ref_b)) => ref_a == ref_b,
-        (UpvarCapture::ByValue, _) | (UpvarCapture::ByUse, _) | (UpvarCapture::ByRef(_), _) => {
-            false
-        }
-    };
-
-    let swap = if eq_capture_kind {
-        false
-    } else {
-        // We select the CaptureKind which ranks higher based the following priority order:
-        // (ByUse | ByValue) > MutBorrow > UniqueImmBorrow > ImmBorrow
-        match (capture_info_a.capture_kind, capture_info_b.capture_kind) {
-            (UpvarCapture::ByUse, UpvarCapture::ByValue)
-            | (UpvarCapture::ByValue, UpvarCapture::ByUse) => {
-                panic!("Same capture can't be ByUse and ByValue at the same time")
-            }
-            (UpvarCapture::ByValue, UpvarCapture::ByValue)
-            | (UpvarCapture::ByUse, UpvarCapture::ByUse)
-            | (UpvarCapture::ByValue | UpvarCapture::ByUse, UpvarCapture::ByRef(_)) => false,
-            (UpvarCapture::ByRef(_), UpvarCapture::ByValue | UpvarCapture::ByUse) => true,
-            (UpvarCapture::ByRef(ref_a), UpvarCapture::ByRef(ref_b)) => {
-                match (ref_a, ref_b) {
-                    // Take LHS:
-                    (BorrowKind::UniqueImmutable | BorrowKind::Mutable, BorrowKind::Immutable)
-                    | (BorrowKind::Mutable, BorrowKind::UniqueImmutable) => false,
-
-                    // Take RHS:
-                    (BorrowKind::Immutable, BorrowKind::UniqueImmutable | BorrowKind::Mutable)
-                    | (BorrowKind::UniqueImmutable, BorrowKind::Mutable) => true,
-
-                    (BorrowKind::Immutable, BorrowKind::Immutable)
-                    | (BorrowKind::UniqueImmutable, BorrowKind::UniqueImmutable)
-                    | (BorrowKind::Mutable, BorrowKind::Mutable) => {
-                        panic!("Expected unequal capture kinds");
-                    }
-                }
-            }
-        }
-    };
-
-    if swap {
-        mem::swap(capture_info_a, capture_info_b);
+    // We select the CaptureKind which ranks higher based the following priority order:
+    // (ByUse | ByValue) > MutBorrow > UniqueImmBorrow > ImmBorrow
+    match capture_info_a.capture_kind.partial_cmp(&capture_info_b.capture_kind) {
+        Some(cmp::Ordering::Equal) | Some(cmp::Ordering::Greater) => {}
+        Some(cmp::Ordering::Less) => mem::swap(capture_info_a, capture_info_b),
+        None => panic!("Same capture can't be ByUse and ByValue at the same time"),
     }
 }
 
@@ -1494,19 +1448,16 @@ fn truncate_place_to_len_and_update_capture_kind(
     // Note that if the place contained Deref of a raw pointer it would've not been MutBorrow, so
     // we don't need to worry about that case here.
     match info.capture_kind {
-        UpvarCapture::ByRef(BorrowKind::Mutable) => {
-            for i in len..place.projections.len() {
-                if place.projections[i].kind == ProjectionKind::Deref
+        UpvarCapture::ByRef(BorrowKind::Mutable)
+            if (len..place.projections.len()).any(|i| {
+                place.projections[i].kind == ProjectionKind::Deref
                     && is_mut_ref(place.ty_before_projection(i))
-                {
-                    info.capture_kind = UpvarCapture::ByRef(BorrowKind::UniqueImmutable);
-                    break;
-                }
-            }
+            }) =>
+        {
+            info.capture_kind = UpvarCapture::ByRef(BorrowKind::UniqueImmutable);
         }
 
-        UpvarCapture::ByRef(..) => {}
-        UpvarCapture::ByValue | UpvarCapture::ByUse => {}
+        UpvarCapture::ByRef(_) | UpvarCapture::ByValue | UpvarCapture::ByUse => {}
     }
 
     // Now fix the sources, to point at the smaller place.
@@ -1582,6 +1533,7 @@ fn determine_place_ancestry_relation(place_a: &Place, place_b: &Place) -> PlaceA
 /// }
 /// ```
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn truncate_capture_for_optimization(mut place: Place, info: &mut CaptureInfo) -> Place {
     let is_shared_ref = |ty: Ty<'_>| matches!(ty.kind(), TyKind::Ref(.., Mutability::Not));
 

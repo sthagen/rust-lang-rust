@@ -104,12 +104,14 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 })
                 .filter_map(|variant| {
                     let sole_field = &variant.single_field();
-                    let sole_field_ty = sole_field.ty(self.tcx, args).skip_norm_wip();
+                    let sole_field_ty = sole_field.ty(self.tcx, *args).skip_norm_wip();
                     if self.same_type_modulo_infer(sole_field_ty, exp_found.found) {
                         let variant_path =
                             with_no_trimmed_paths!(self.tcx.def_path_str(variant.def_id));
                         // FIXME #56861: DRYer prelude filtering
-                        if let Some(path) = variant_path.strip_prefix("std::prelude::")
+                        if let Some(path) = variant_path
+                            .strip_prefix("std::prelude::")
+                            .or_else(|| variant_path.strip_prefix("core::prelude::"))
                             && let Some((_, path)) = path.split_once("::")
                         {
                             return Some(path.to_string());
@@ -350,7 +352,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 .fields
                 .iter()
                 .filter(|field| field.vis.is_accessible_from(field.did, self.tcx))
-                .map(|field| (field.name, field.ty(self.tcx, expected_args).skip_norm_wip()))
+                .map(|field| (field.name, field.ty(self.tcx, *expected_args).skip_norm_wip()))
                 .find(|(_, ty)| self.same_type_modulo_infer(*ty, exp_found.found))
                 && let ObligationCauseCode::Pattern { span: Some(span), .. } = *cause.code()
                 && let Ok(snippet) = self.tcx.sess.source_map().span_to_snippet(span)

@@ -124,7 +124,7 @@ impl Drop for EdgeFrame<'_> {
 }
 
 #[derive(Debug)]
-pub(super) enum DepNodeColor {
+pub enum DepNodeColor {
     Green(DepNodeIndex),
     Red,
     Unknown,
@@ -176,7 +176,7 @@ impl DepGraph {
         session: &Session,
         prev_graph: Arc<SerializedDepGraph>,
         prev_work_products: WorkProductMap,
-        encoder: FileEncoder<'static>,
+        encoder: FileEncoder,
     ) -> DepGraph {
         let prev_index_space_len = prev_graph.index_space_len();
 
@@ -676,7 +676,7 @@ impl DepGraphData {
             let ok = match color {
                 DepNodeColor::Unknown => true,
                 DepNodeColor::Red => false,
-                DepNodeColor::Green(..) => sess.opts.jobs.frontend.is_some(), // Other threads may mark this green
+                DepNodeColor::Green(..) => sess.opts.jobs.frontend.is_parallel(), // Other threads may mark this green
             };
             if !ok {
                 panic!("{}", msg())
@@ -861,12 +861,6 @@ impl DepGraph {
         self.data.as_ref().and_then(|data| data.previous_work_products.get(v).cloned())
     }
 
-    /// Access the map of work-products created during the cached run. Only
-    /// used during saving of the dep-graph.
-    pub fn previous_work_products(&self) -> &WorkProductMap {
-        &self.data.as_ref().unwrap().previous_work_products
-    }
-
     pub fn debug_was_loaded_from_disk(&self, dep_node: DepNode) -> bool {
         self.data.as_ref().unwrap().debug_loaded_from_disk.lock().contains(&dep_node)
     }
@@ -883,7 +877,7 @@ impl DepGraph {
             .any(|node| node.kind == dep_kind)
     }
 
-    fn node_color(&self, dep_node: &DepNode) -> DepNodeColor {
+    pub fn node_color(&self, dep_node: &DepNode) -> DepNodeColor {
         if let Some(ref data) = self.data {
             return data.node_color(dep_node);
         }
@@ -1216,7 +1210,7 @@ impl CurrentDepGraph {
     fn new(
         session: &Session,
         prev_index_space_len: usize,
-        encoder: FileEncoder<'static>,
+        encoder: FileEncoder,
         previous: Arc<SerializedDepGraph>,
     ) -> Self {
         let mut stable_hasher = StableHasher::new();

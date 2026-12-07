@@ -77,6 +77,42 @@ unsafe fn test_avx2() {
     test_mm256_abs_epi8();
 
     #[target_feature(enable = "avx2")]
+    unsafe fn test_mm256_avg_epu8() {
+        let (a, b) = (_mm256_set1_epi8(3), _mm256_set1_epi8(9));
+        let r = _mm256_avg_epu8(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi8(6));
+
+        // Intermediary sum can overflow, but the final result not.
+        let (a, b) = (_mm256_set1_epi8(u8::MAX as i8), _mm256_set1_epi8((u8::MAX - 2) as i8));
+        let r = _mm256_avg_epu8(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi8((u8::MAX - 1) as i8));
+
+        // Odd sums are rounded up.
+        let (a, b) = (_mm256_set1_epi8(3), _mm256_set1_epi8(6));
+        let r = _mm256_avg_epu8(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi8(5));
+    }
+    test_mm256_avg_epu8();
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn test_mm256_avg_epu16() {
+        let (a, b) = (_mm256_set1_epi16(3), _mm256_set1_epi16(9));
+        let r = _mm256_avg_epu16(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi16(6));
+
+        // Intermediary sum can overflow, but the final result not.
+        let (a, b) = (_mm256_set1_epi16(u16::MAX as i16), _mm256_set1_epi16((u16::MAX - 2) as i16));
+        let r = _mm256_avg_epu16(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi16((u16::MAX - 1) as i16));
+
+        // Odd sums are rounded up.
+        let (a, b) = (_mm256_set1_epi16(3), _mm256_set1_epi16(6));
+        let r = _mm256_avg_epu16(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi16(5));
+    }
+    test_mm256_avg_epu16();
+
+    #[target_feature(enable = "avx2")]
     unsafe fn test_mm256_hadd_epi16() {
         let a = _mm256_set1_epi16(2);
         let b = _mm256_set1_epi16(4);
@@ -596,6 +632,14 @@ unsafe fn test_avx2() {
         // A multiplier of 4 is word-addressing
         let r = _mm_i64gather_epi32::<4>(arr.as_ptr(), _mm_setr_epi64x(0, 16));
         assert_eq_m128i(r, _mm_setr_epi32(0, 16, 0, 0));
+
+        let arr: [i32; 128] = core::array::from_fn(|i| i as i32);
+        // `offset * scale` overflows and wraps around to 16 * 4 and 32 * 4
+        let r = _mm_i64gather_epi32::<4>(
+            arr.as_ptr(),
+            _mm_setr_epi64x(i64::MIN + 16, i64::MIN / 2 + 32),
+        );
+        assert_eq_m128i(r, _mm_setr_epi32(16, 32, 0, 0));
     }
     test_mm_i64gather_epi32();
 
@@ -1108,6 +1152,22 @@ unsafe fn test_avx2() {
         assert_eq_m256i(r, e);
     }
     test_mm256_mulhrs_epi16();
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn test_mm256_mulhi_epi16() {
+        let (a, b) = (_mm256_set1_epi16(1000), _mm256_set1_epi16(-1001));
+        let r = _mm256_mulhi_epi16(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi16(-16));
+    }
+    test_mm256_mulhi_epi16();
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn test_mm256_mulhi_epu16() {
+        let (a, b) = (_mm256_set1_epi16(1000), _mm256_set1_epi16(1001));
+        let r = _mm256_mulhi_epu16(a, b);
+        assert_eq_m256i(r, _mm256_set1_epi16(15));
+    }
+    test_mm256_mulhi_epu16();
 
     #[target_feature(enable = "avx2")]
     unsafe fn test_mm256_packs_epi16() {

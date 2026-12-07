@@ -8,13 +8,13 @@
 use std::cell::Cell;
 use std::slice;
 
-use rustc_ast::MetaItemKind;
 use rustc_attr_ir::diagnostic::Directive;
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_attr_ir::lint::LintCheck;
 use rustc_attr_ir::target::{AssocCtxt, MethodKind, Target};
 use rustc_attr_ir::{
     Attribute, AttributeKind, DocAttribute, EiiDecl, EiiImpl, EiiImplResolution, InlineAttr,
-    OptimizeAttr, ReprAttr, find_attr,
+    OptimizeAttr, ReprAttr, RustcAssertVarianceKind, find_attr,
 };
 use rustc_attr_parsing::AttributeParser;
 use rustc_data_structures::thin_vec::ThinVec;
@@ -28,19 +28,17 @@ use rustc_hir::{
     ItemKind, Mod, Node, ParamName, TraitItem,
 };
 use rustc_lint_defs::builtin::{
-    CONFLICTING_REPR_HINTS, INVALID_DOC_ATTRIBUTES, MALFORMED_DIAGNOSTIC_ATTRIBUTES,
-    MALFORMED_DIAGNOSTIC_FORMAT_LITERALS, MISPLACED_DIAGNOSTIC_ATTRIBUTES, REPEATED_REPRS,
-    UNUSED_ATTRIBUTES,
+    INVALID_DOC_ATTRIBUTES, MALFORMED_DIAGNOSTIC_ATTRIBUTES, MALFORMED_DIAGNOSTIC_FORMAT_LITERALS,
+    MISPLACED_DIAGNOSTIC_ATTRIBUTES, REPEATED_REPRS, UNUSED_ATTRIBUTES,
 };
 use rustc_macros::Diagnostic;
 use rustc_middle::hir::nested_filter;
 use rustc_middle::query::Providers;
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
-use rustc_middle::ty::{self, TyCtxt, TypingMode, Unnormalized};
-use rustc_session::diagnostics::feature_err;
+use rustc_middle::ty::{self, TyCtxt, TypingMode, Unnormalized, Variance};
 use rustc_span::edition::Edition;
-use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug, kw, span_bug, sym};
+use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug, span_bug, sym};
 use rustc_structures::CrateType;
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::infer::{TyCtxtInferExt, ValuePairs};
@@ -136,13 +134,9 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             match attr {
                 Attribute::Parsed(attr_kind) => {
                     self.check_one_parsed_attribute(hir_id, span, target, item, attr_kind);
-                    self.check_unused_attribute(hir_id, attr);
                 }
-                Attribute::Unparsed(_) => {
-                    match attr.path().as_slice() {
-                        // ok
-                        [sym::allow | sym::expect | sym::warn | sym::deny | sym::forbid, ..] => {}
-
+                Attribute::Tool { item: u, .. } | Attribute::DeriveHelper(u) => {
+                    match &*u.path.segments {
                         [name, rest @ ..] => {
                             if BUILTIN_ATTRIBUTE_SET.contains(name) {
                                 if rest.len() > 0
@@ -156,7 +150,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                                 }
 
                                 span_bug!(
-                                    attr.span(),
+                                    u.span,
                                     "builtin attribute {name:?} not handled by `CheckAttrVisitor`"
                                 )
                             }
@@ -164,8 +158,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
 
                         [] => unreachable!(),
                     }
-
-                    self.check_unused_attribute(hir_id, attr);
                 }
             }
         }
@@ -189,6 +181,9 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         attr: &AttributeKind,
     ) {
         match attr {
+            AttributeKind::LintCBufferLength { pointer, length } => {
+                self.check_c_buffer_length(hir_id, target, *pointer, *length)
+            }
             AttributeKind::ProcMacro => {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::FunctionLike)
             }
@@ -198,10 +193,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::ProcMacroDerive { .. } => {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::Derive)
             }
-            AttributeKind::RustcAllowConstFnUnstable(_, first_span) => {
-                self.check_rustc_allow_const_fn_unstable(hir_id, *first_span, span, target)
-            }
-            AttributeKind::Naked(..) => self.check_naked(hir_id, target),
             AttributeKind::MayDangle(attr_span) => self.check_may_dangle(hir_id, *attr_span),
             AttributeKind::Doc(attr) => self.check_doc_attrs(attr, hir_id, target),
             AttributeKind::EiiImpl(eii_impl) => self.check_eii_impl(eii_impl),
@@ -220,9 +211,10 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::OnTypeError { directive, .. } => {
                 self.check_diagnostic_on_type_error(hir_id, directive.as_deref())
             }
-            AttributeKind::Linkage(_linkage, span) => {
-                self.check_linkage(*span, hir_id, target, item)
+            AttributeKind::RustcAssertVariance { span: attr_span, kind } => {
+                self.check_rustc_assert_variance(span, *attr_span, hir_id, target, *kind);
             }
+            AttributeKind::LintCheck(lints) => self.check_lint_check(hir_id, lints),
 
             // All of the following attributes have no specific checks.
             // tidy-alphabetical-start
@@ -246,7 +238,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::DefaultLibAllocator => (),
             AttributeKind::Deprecated { .. } => (),
             AttributeKind::DoNotRecommend => (),
-            // `#[doc]` is actually a lot more than just doc comments, so is checked below
             AttributeKind::DocComment { .. } => (),
             AttributeKind::EiiDeclaration { .. } => (),
             AttributeKind::ExportName { .. } => (),
@@ -264,14 +255,23 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::LinkName { .. } => (),
             AttributeKind::LinkOrdinal { .. } => (),
             AttributeKind::LinkSection { .. } => (),
+            AttributeKind::Linkage(..) => (),
+            AttributeKind::LintAsPtr => (),
+            AttributeKind::LintMustMatchExhaustively(..) => (),
+            AttributeKind::LintNeverReturnsNullPtr => (),
+            AttributeKind::LintNoImplicitAutorefs => (),
+            AttributeKind::LintPanicsWhenZero => (),
+            AttributeKind::LintPassByValue => (),
+            AttributeKind::LintShouldNotBeCalledOnConstItems => (),
             AttributeKind::LoopMatch(..) => (),
             AttributeKind::MacroEscape => (),
             AttributeKind::MacroExport { .. } => (),
             AttributeKind::MacroUse { .. } => (),
             AttributeKind::Marker => (),
             AttributeKind::MoveSizeLimit { .. } => (),
-            AttributeKind::MustNotSupend { .. } => (),
+            AttributeKind::MustNotSuspend { .. } => (),
             AttributeKind::MustUse { .. } => (),
+            AttributeKind::Naked(..) => (),
             AttributeKind::NeedsAllocator => (),
             AttributeKind::NeedsPanicRuntime => (),
             AttributeKind::NoBuiltins => (),
@@ -303,9 +303,9 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::RustcAllocator => (),
             AttributeKind::RustcAllocatorZeroed => (),
             AttributeKind::RustcAllocatorZeroedVariant { .. } => (),
+            AttributeKind::RustcAllowConstFnUnstable(..) => (),
             AttributeKind::RustcAllowIncoherentImpl(..) => (),
             AttributeKind::RustcAllowLifetimeDependentSpecialization => (),
-            AttributeKind::RustcAsPtr => (),
             AttributeKind::RustcAutodiff(..) => (),
             AttributeKind::RustcBodyStability { .. } => (),
             AttributeKind::RustcBuiltinMacro { .. } => (),
@@ -350,7 +350,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::RustcIfThisChanged(..) => (),
             AttributeKind::RustcInheritOverflowChecks => (),
             AttributeKind::RustcInsignificantDtor => (),
-            AttributeKind::RustcIntrinsic => (),
+            AttributeKind::RustcIntrinsic { .. } => (),
             AttributeKind::RustcIntrinsicConstStableIndirect => (),
             AttributeKind::RustcLegacyConstGenerics { .. } => (),
             AttributeKind::RustcLintOptDenyFieldAccess { .. } => (),
@@ -360,9 +360,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::RustcMacroTransparency(_) => (),
             AttributeKind::RustcMain => (),
             AttributeKind::RustcMir(_) => (),
-            AttributeKind::RustcMustMatchExhaustively(..) => (),
-            AttributeKind::RustcNeverReturnsNullPtr => (),
-            AttributeKind::RustcNoImplicitAutorefs => (),
             AttributeKind::RustcNoImplicitBounds => (),
             AttributeKind::RustcNoMirInline => (),
             AttributeKind::RustcNoWritable => (),
@@ -372,9 +369,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::RustcObjcClass { .. } => (),
             AttributeKind::RustcObjcSelector { .. } => (),
             AttributeKind::RustcOffloadKernel => (),
-            AttributeKind::RustcPanicsWhenZero => (),
             AttributeKind::RustcParenSugar => (),
-            AttributeKind::RustcPassByValue => (),
             AttributeKind::RustcPassIndirectlyInNonRusticAbis(..) => (),
             AttributeKind::RustcPreserveUbChecks => (),
             AttributeKind::RustcProcMacroDecls => (),
@@ -382,16 +377,16 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::RustcReallocator => (),
             AttributeKind::RustcRegions => (),
             AttributeKind::RustcScalableVector { .. } => (),
-            AttributeKind::RustcShouldNotBeCalledOnConstItems => (),
+            AttributeKind::RustcShowSpans(_) => (),
             AttributeKind::RustcSimdMonomorphizeLaneLimit(..) => (),
             AttributeKind::RustcSkipDuringMethodDispatch { .. } => (),
-
             AttributeKind::RustcSpecializationTrait => (),
             AttributeKind::RustcStdInternalSymbol => (),
             AttributeKind::RustcStrictCoherence(..) => (),
+            AttributeKind::RustcTestEntrypointMarker => (),
             AttributeKind::RustcTestMarker(..) => (),
             AttributeKind::RustcThenThisWouldNeed(..) => (),
-            AttributeKind::RustcTrivialFieldReads => (),
+            AttributeKind::RustcTrivialFieldReads(..) => (),
             AttributeKind::Sanitize { .. } => {}
             AttributeKind::ShouldPanic { .. } => (),
             AttributeKind::Splat(..) => (),
@@ -401,6 +396,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             AttributeKind::ThreadLocal => (),
             AttributeKind::TrackCaller(_) => (),
             AttributeKind::TypeLengthLimit { .. } => (),
+            AttributeKind::UncheckedTypeAlias => (),
             AttributeKind::Unroll(..) => (),
             AttributeKind::UnstableFeatureBound(..) => (),
             AttributeKind::UnstableRemoved(..) => (),
@@ -553,6 +549,48 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Checks use of buffer/length parameters in `#[lint::c_buffer_length]`
+    fn check_c_buffer_length(&self, hir_id: HirId, target: Target, pointer: Ident, length: Ident) {
+        if !matches!(target, Target::Fn | Target::ForeignFn) {
+            return;
+        }
+        let def_id = hir_id.owner.def_id;
+        let names = self.tcx.fn_arg_idents(def_id);
+        let sig = self.tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip().skip_binder();
+        let fn_span = self.tcx.item_ident(def_id).span;
+        for (ident, is_pointer) in [(pointer, true), (length, false)] {
+            let normalized_ident = ident.normalize_to_macro_rules();
+            let param = names.iter().zip(sig.inputs()).find_map(|(name, &ty)| {
+                let name = name.filter(|n| n.normalize_to_macro_rules() == normalized_ident)?;
+                Some((name.span, ty))
+            });
+            let (span, name) = (ident.span, ident.name);
+            let Some((param_span, ty)) = param else {
+                self.dcx().emit_err(diagnostics::CBufferLengthParameter::Missing {
+                    span,
+                    fn_span,
+                    name,
+                });
+                continue;
+            };
+            let reason = if is_pointer && !ty.is_raw_ptr() {
+                "the buffer parameter must have a raw pointer type"
+            } else if !is_pointer && !ty.is_integral() {
+                "the length parameter must have an integer type"
+            } else {
+                continue;
+            };
+            self.dcx().emit_err(diagnostics::CBufferLengthParameter::WrongType {
+                span,
+                fn_span,
+                param_span,
+                name,
+                ty,
+                reason,
+            });
         }
     }
 
@@ -718,7 +756,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                         }
                     });
 
-                    let is_allowed = argument_name == sym::Expected || argument_name == sym::Found;
+                    let is_allowed = argument_name == sym::expected || argument_name == sym::found;
                     if !(has_generic | is_allowed) {
                         self.tcx.emit_node_span_lint(
                             MALFORMED_DIAGNOSTIC_FORMAT_LITERALS,
@@ -729,32 +767,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                     }
                 });
             }
-        }
-    }
-
-    /// Checks if `#[naked]` is applied to a function definition.
-    fn check_naked(&self, hir_id: HirId, target: Target) {
-        match target {
-            Target::Fn
-            | Target::Method(
-                MethodKind::Trait { body: true } | MethodKind::TraitImpl | MethodKind::Inherent,
-            ) => {
-                let fn_sig = self.tcx.hir_node(hir_id).fn_sig().unwrap();
-                let abi = fn_sig.header.abi;
-                if abi.is_rustic_abi() && !self.tcx.features().naked_functions_rustic_abi() {
-                    feature_err(
-                        &self.tcx.sess,
-                        sym::naked_functions_rustic_abi,
-                        fn_sig.span,
-                        format!(
-                            "`#[naked]` is currently unstable on `extern \"{}\"` functions",
-                            abi.as_str()
-                        ),
-                    )
-                    .emit();
-                }
-            }
-            _ => {}
         }
     }
 
@@ -904,19 +916,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         }
     }
 
-    fn check_doc_keyword_and_attribute(&self, span: Span, hir_id: HirId, attr_name: &'static str) {
-        let item_kind = match self.tcx.hir_node(hir_id) {
-            hir::Node::Item(item) => Some(&item.kind),
-            _ => None,
-        };
-        if let Some(ItemKind::Const(ident, _gen, _ty, _rhs)) = item_kind
-            && ident.name == kw::Underscore
-        {
-        } else {
-            self.dcx().emit_err(diagnostics::DocKeywordAttributeNotAnonConst { span, attr_name });
-        }
-    }
-
     /// Runs various checks on `#[doc]` attributes.
     fn check_doc_attrs(&self, attr: &DocAttribute, hir_id: HirId, target: Target) {
         let DocAttribute {
@@ -934,7 +933,8 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             // already checked in attr_parsing
             auto_cfg_change: _,
             fake_variadic,
-            keyword,
+            // already checked in attr_parsing
+            keyword: _,
             masked,
             // FIXME: currently unchecked
             notable_trait: _,
@@ -957,18 +957,12 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             test_attrs: _,
             // already checked in attr_parsing
             no_crate_inject: _,
-            attribute,
+            // already checked in attr_parsing
+            attribute: _,
         } = attr;
 
         for (alias, span) in aliases {
             self.check_doc_alias_value(*span, hir_id, target, *alias);
-        }
-
-        if let Some((_, span)) = keyword {
-            self.check_doc_keyword_and_attribute(*span, hir_id, "keyword");
-        }
-        if let Some((_, span)) = attribute {
-            self.check_doc_keyword_and_attribute(*span, hir_id, "attribute");
         }
 
         if let Some(span) = fake_variadic {
@@ -1113,108 +1107,14 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
             let hint_spans = hint_spans.clone().collect();
             self.dcx().emit_err(diagnostics::ReprConflicting { hint_spans });
         }
-        // Warn on repr(u8, u16), repr(C, simd), and c-like-enum-repr(C, u8)
+        // Also error on repr(u8, u16), repr(C, simd), and c-like-enum-repr(C, u8)
         if (int_reprs > 1)
             || (is_simd && is_c)
-            || (int_reprs == 1 && is_c && item.is_some_and(is_c_like_enum))
+            || (int_reprs == 1 && is_c && item.is_some_and(is_fieldless_enum))
         {
-            self.tcx.emit_node_span_lint(
-                CONFLICTING_REPR_HINTS,
-                hir_id,
-                hint_spans.collect::<Vec<Span>>(),
-                diagnostics::ReprConflictingLint,
-            );
+            let hint_spans = hint_spans.clone().collect();
+            self.dcx().emit_err(diagnostics::ReprConflicting { hint_spans });
         }
-    }
-
-    /// Outputs an error for `#[allow_internal_unstable]` which can only be applied to macros.
-    /// (Allows proc_macro functions)
-    fn check_rustc_allow_const_fn_unstable(
-        &self,
-        hir_id: HirId,
-        attr_span: Span,
-        span: Span,
-        target: Target,
-    ) {
-        match target {
-            Target::Fn | Target::Method(_) => {
-                if !self.tcx.is_const_fn(hir_id.expect_owner().to_def_id()) {
-                    self.tcx
-                        .dcx()
-                        .emit_err(diagnostics::RustcAllowConstFnUnstable { attr_span, span });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn check_unused_attribute(&self, hir_id: HirId, attr: &Attribute) {
-        // Warn on useless empty attributes.
-        // FIXME(jdonszelmann): this lint should be moved to attribute parsing, see `AcceptContext::warn_empty_attribute`
-        let note =
-            if attr.has_any_name(&[sym::allow, sym::expect, sym::warn, sym::deny, sym::forbid])
-                && attr.meta_item_list().is_some_and(|list| list.is_empty())
-            {
-                diagnostics::UnusedNote::EmptyList { name: attr.name().unwrap() }
-            } else if attr.has_any_name(&[
-                sym::allow,
-                sym::warn,
-                sym::deny,
-                sym::forbid,
-                sym::expect,
-            ]) && let Some(meta) = attr.meta_item_list()
-                && let [meta] = meta.as_slice()
-                && let Some(item) = meta.meta_item()
-                && let MetaItemKind::NameValue(_) = &item.kind
-                && item.path == sym::reason
-            {
-                diagnostics::UnusedNote::NoLints { name: attr.name().unwrap() }
-            } else if attr.has_any_name(&[
-                sym::allow,
-                sym::warn,
-                sym::deny,
-                sym::forbid,
-                sym::expect,
-            ]) && let Some(meta) = attr.meta_item_list()
-                && meta.iter().any(|meta| {
-                    meta.meta_item().is_some_and(|item| {
-                        item.path == sym::linker_messages || item.path == sym::linker_info
-                    })
-                })
-            {
-                if hir_id != CRATE_HIR_ID {
-                    return;
-                } else {
-                    let never_needs_link = self
-                        .tcx
-                        .crate_types()
-                        .iter()
-                        .all(|kind| matches!(kind, CrateType::Rlib | CrateType::StaticLib));
-                    if never_needs_link {
-                        diagnostics::UnusedNote::LinkerMessagesBinaryCrateOnly
-                    } else {
-                        return;
-                    }
-                }
-            } else if hir_id == CRATE_HIR_ID
-                && attr.has_any_name(&[sym::allow, sym::warn, sym::deny, sym::forbid, sym::expect])
-                && let Some(meta) = attr.meta_item_list()
-                && meta.iter().any(|meta| {
-                    meta.meta_item().is_some_and(|item| item.path == sym::dead_code_pub_in_binary)
-                })
-                && !self.tcx.crate_types().contains(&CrateType::Executable)
-            {
-                diagnostics::UnusedNote::NoEffectDeadCodePubInBinary
-            } else {
-                return;
-            };
-
-        self.tcx.emit_node_span_lint(
-            UNUSED_ATTRIBUTES,
-            hir_id,
-            attr.span(),
-            diagnostics::Unused { attr_span: attr.span(), note },
-        );
     }
 
     /// A best effort attempt to create an error for a mismatching proc macro signature.
@@ -1393,28 +1293,106 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         }
     }
 
-    fn check_linkage(
+    fn check_rustc_assert_variance(
         &self,
         span: Span,
+        attr_span: Span,
         hir_id: HirId,
         target: Target,
-        item: Option<&'tcx Item<'tcx>>,
+        kind: RustcAssertVarianceKind,
     ) {
-        // FIXME(eii) Once eii is no longer so experimental, suggest doing
-        // linkage stuff with externally implementable items instead
-        match target {
-            Target::ForeignStatic
-                if self.tcx.is_mutable_static(hir_id.expect_owner().def_id.into()) =>
-            {
-                self.tcx.dcx().emit_err(diagnostics::StaticMutLinkage { span });
+        // If the target is invalid the parser has already emitted an error
+        if !matches!(target, Target::TypeParam | Target::LifetimeParam | Target::ConstParam) {
+            return;
+        }
+
+        let Node::GenericParam(param) = self.tcx.hir_node(hir_id) else { return };
+        let owner = hir_id.owner.to_def_id();
+        let variances = self.tcx.variances_of(owner);
+        let generics = self.tcx.generics_of(owner);
+
+        let variance = generics
+            .own_params
+            .iter()
+            .zip(variances.iter())
+            .filter(|(other_param, _)| other_param.def_id == param.def_id.to_def_id())
+            .map(|(_, variance)| variance)
+            .nth(0)
+            .expect("generic parameter should have variance");
+
+        match (kind, variance) {
+            (RustcAssertVarianceKind::Covariant, Variance::Covariant) => {}
+            (RustcAssertVarianceKind::Invariant, Variance::Invariant) => {}
+            (RustcAssertVarianceKind::Contravariant, Variance::Contravariant) => {}
+            (RustcAssertVarianceKind::Bivariant, Variance::Bivariant) => {}
+            (asserted, actual) => {
+                let expected_variance = match asserted {
+                    RustcAssertVarianceKind::Covariant => sym::covariant,
+                    RustcAssertVarianceKind::Invariant => sym::invariant,
+                    RustcAssertVarianceKind::Contravariant => sym::contravariant,
+                    RustcAssertVarianceKind::Bivariant => sym::bivariant,
+                };
+
+                let actual_variance = match actual {
+                    Variance::Covariant => sym::covariant,
+                    Variance::Invariant => sym::invariant,
+                    Variance::Contravariant => sym::contravariant,
+                    Variance::Bivariant => sym::bivariant,
+                };
+
+                let item_ident = self.tcx.item_ident(owner);
+
+                let note = diagnostics::RustcAssertVarianceFailedNote { span: attr_span };
+                self.tcx.dcx().emit_err(diagnostics::RustcAssertVarianceFailed {
+                    item_span: self.tcx.def_span(owner),
+                    note,
+                    param_ident: param.name.ident(),
+                    param_span: span,
+                    item_ident,
+                    expected_variance,
+                    actual_variance,
+                });
             }
-            Target::Fn
-                if let Item { kind: ItemKind::Fn { sig, .. }, .. } = item.unwrap()
-                    && matches!(sig.header.constness, Constness::Const { .. }) =>
-            {
-                self.tcx.dcx().emit_err(diagnostics::ConstFnLinkage { span });
+        }
+    }
+
+    fn check_lint_check(&self, hir_id: HirId, lints: &[LintCheck]) {
+        for LintCheck { lint_name_normalized, lint_span, .. } in lints {
+            if lint_name_normalized.is(sym::dead_code_pub_in_binary) {
+                if !self.tcx.crate_types().contains(&CrateType::Executable) {
+                    self.tcx.emit_node_span_lint(
+                        UNUSED_ATTRIBUTES,
+                        hir_id,
+                        *lint_span,
+                        diagnostics::Unused {
+                            attr_span: *lint_span,
+                            note: diagnostics::UnusedNote::NoEffectDeadCodePubInBinary,
+                        },
+                    );
+                }
             }
-            _ => {}
+
+            if lint_name_normalized.is(sym::linker_messages)
+                | lint_name_normalized.is(sym::linker_info)
+            {
+                if hir_id == CRATE_HIR_ID
+                    && self
+                        .tcx
+                        .crate_types()
+                        .iter()
+                        .all(|kind| matches!(kind, CrateType::Rlib | CrateType::StaticLib))
+                {
+                    self.tcx.emit_node_span_lint(
+                        UNUSED_ATTRIBUTES,
+                        hir_id,
+                        *lint_span,
+                        diagnostics::Unused {
+                            attr_span: *lint_span,
+                            note: diagnostics::UnusedNote::LinkerMessagesBinaryCrateOnly,
+                        },
+                    );
+                }
+            }
         }
     }
 }
@@ -1526,7 +1504,7 @@ impl<'tcx> Visitor<'tcx> for CheckAttrVisitor<'tcx> {
     }
 }
 
-fn is_c_like_enum(item: &Item<'_>) -> bool {
+fn is_fieldless_enum(item: &Item<'_>) -> bool {
     if let ItemKind::Enum(_, _, ref def) = item.kind {
         for variant in def.variants {
             match variant.data {

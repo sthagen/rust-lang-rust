@@ -37,7 +37,7 @@ pub fn codegen_naked_asm<
         line_spans,
         targets: _,
         unwind: _,
-    } = mir.basic_blocks[START_BLOCK].terminator().kind
+    } = mir.basic_blocks[START_BLOCK].terminator.kind
     else {
         bug!("#[naked] functions should always terminate with an asm! block")
     };
@@ -153,7 +153,7 @@ fn prefix_and_suffix<'tcx>(
     let asm_binary_format = &tcx.sess.target.binary_format;
 
     let is_arm = tcx.sess.target.arch == Arch::Arm;
-    let is_thumb = tcx.sess.internal_target_features.contains(&sym::thumb_mode);
+    let is_thumb = tcx.sess.rust_target_features.contains(&sym::thumb_mode);
     let function_sections =
         tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
 
@@ -503,6 +503,7 @@ fn wasm_type<'tcx>(signature: &mut String, arg_abi: &ArgAbi<'_, Ty<'tcx>>, ptr_t
 
 fn wasm_primitive(primitive: Primitive, ptr_type: &'static str) -> &'static str {
     match primitive {
+        Primitive::Bool => "i32",
         Primitive::Int(integer, _) => match integer {
             Integer::I8 | Integer::I16 | Integer::I32 => "i32",
             Integer::I64 => "i64",
@@ -514,6 +515,7 @@ fn wasm_primitive(primitive: Primitive, ptr_type: &'static str) -> &'static str 
             Float::F16B => bug!("`f16b` unsupported on wasm"),
             Float::F16 | Float::F32 => "f32",
             Float::F64 => "f64",
+            Float::X87F80 => bug!("`x87_f80` unsupported on wasm"),
             Float::F128 => "i64, i64",
             Float::PpcF128 => bug!("`ppcf128` unsupported on wasm"),
         },

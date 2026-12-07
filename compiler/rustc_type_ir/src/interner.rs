@@ -22,7 +22,8 @@ use crate::solve::{
 use crate::visit::{Flags, TypeVisitable};
 use crate::{
     self as ty, AliasTermKind, BoundRegion, BoundVar, CanonicalParamEnvCache, Const, ConstKind,
-    DebruijnIndex, Region, RegionKind, RegionVid, TraitRef, WithCachedTypeInfo, search_graph,
+    DebruijnIndex, Region, RegionKind, RegionVid, TraitRef, ValTreeKind, WithCachedTypeInfo,
+    search_graph,
 };
 
 /// The central trait in the shared abstraction layer, specifying all implementation-specific
@@ -57,7 +58,7 @@ pub trait Interner:
     + IrPrint<ty::ExistentialTraitRef<Self>>
     + IrPrint<ty::ExistentialProjection<Self>>
     + IrPrint<ty::ProjectionClause<Self>>
-    + IrPrint<ty::NormalizesTo<Self>>
+    + IrPrint<ty::SelectAssocCandidate<Self>>
     + IrPrint<ty::SubtypePredicate<Self>>
     + IrPrint<ty::CoercePredicate<Self>>
     + IrPrint<ty::FnSig<Self>>
@@ -112,11 +113,14 @@ pub trait Interner:
     type Span: Span<Self>;
 
     type GenericArgs: GenericArgs<Self>;
-    type GenericArgsSlice: Copy + Debug + Hash + Eq + SliceLike<Item = Self::GenericArg>;
+    type GenericArgsSlice<'a>: Copy + Debug + Hash + Eq + SliceLike<Item = Self::GenericArg>
+    where
+        Self: 'a;
     type GenericArg: GenericArg<Self>;
     type Term: Term<Self>;
 
     type BoundVarKinds: BoundVarKinds<Self>;
+    type TypingEnv: TypingEnv<Self>;
 
     type PredefinedOpaques: Copy
         + Debug
@@ -207,7 +211,8 @@ pub trait Interner:
     type ValueConst: ValueConst<Self> + TypeFoldable<Self> + Display;
     type ExprConst: ExprConst<Self>;
     type ValTree: Copy + Debug + Hash + Eq + IntoKind<Kind = ty::ValTreeKind<Self>>;
-    type ScalarInt: Copy + Debug + Hash + Eq;
+    type ScalarInt: ScalarInt<Self>;
+    type Scalar: Copy + Debug + Hash + Eq;
 
     // Kinds of regions
     /// (2026/08/13)
@@ -297,11 +302,11 @@ pub trait Interner:
     type AdtDef: AdtDef<Self>;
     fn adt_def(self, adt_def_id: Self::AdtId) -> Self::AdtDef;
 
-    fn trait_ref_and_own_args_for_alias(
+    fn trait_ref_and_own_args_for_alias<'a>(
         self,
         def_id: Self::TraitAssocTermId,
-        args: Self::GenericArgs,
-    ) -> (ty::TraitRef<Self>, Self::GenericArgsSlice);
+        args: &'a Self::GenericArgs,
+    ) -> (ty::TraitRef<Self>, Self::GenericArgsSlice<'a>);
 
     fn mk_args(self, args: &[Self::GenericArg]) -> Self::GenericArgs;
 
@@ -349,6 +354,15 @@ pub trait Interner:
     fn assumptions_on_binders(self) -> bool;
 
     fn renormalize_rigid_aliases(self) -> bool;
+
+    fn erase_and_anonymize_regions<T: TypeFoldable<Self>>(self, value: T) -> T;
+
+    fn const_eval_resolve_for_typeck(
+        self,
+        typing_env: Self::TypingEnv,
+        ct: ty::AliasConst<Self>,
+        span: Self::Span,
+    ) -> ty::ConstEvalResult<Self>;
 
     fn coroutine_hidden_types(
         self,
@@ -445,9 +459,13 @@ pub trait Interner:
 
     fn is_trait_lang_item(self, def_id: Self::TraitId, lang_item: SolverTraitLangItem) -> bool;
 
-    fn is_adt_lang_item(self, def_id: Self::AdtId, lang_item: SolverAdtLangItem) -> bool;
-
     fn is_default_trait(self, def_id: Self::TraitId) -> bool;
+
+    fn is_implicit_trait(
+        self,
+        def_id: Self::TraitId,
+        including_sized: IncludeSizedImplicitBounds,
+    ) -> bool;
 
     fn is_sizedness_trait(self, def_id: Self::TraitId) -> bool;
 
@@ -504,8 +522,6 @@ pub trait Interner:
     /// Returns `true` if this is an `unsafe trait`.
     fn trait_is_unsafe(self, trait_def_id: Self::TraitId) -> bool;
 
-    fn is_impl_trait_in_trait(self, def_id: Self::DefId) -> bool;
-
     fn delay_bug(self, msg: impl ToString) -> Self::ErrorGuaranteed;
     fn span_delayed_bug(self, span: Self::Span, msg: impl ToString) -> Self::ErrorGuaranteed;
 
@@ -539,10 +555,6 @@ pub trait Interner:
 
     fn item_name(self, item_index: Self::DefId) -> Self::Symbol;
 
-    fn get_anon_re_bounds_lifetime(self, idx: usize, var_idx: usize) -> Option<Region<Self>>;
-
-    fn get_anon_re_canonical_bounds_lifetime(self, idx: usize) -> Option<Region<Self>>;
-
     fn get_re_static_lifetime(self) -> Region<Self>;
 
     fn intern_re_var(self, rv: RegionVid) -> Region<Self>;
@@ -557,8 +569,12 @@ pub trait Interner:
 
     fn intern_canonical_bound(self, var: BoundVar) -> Region<Self>;
 
+    fn intern_valtree(self, valtree_kind: ValTreeKind<Self>) -> Self::ValTree;
+
     type CanonicalInput: Copy + Debug + Hash + Eq + Deref<Target = CanonicalInputData<Self>>;
     fn mk_canonical_input(self, data: CanonicalInputData<Self>) -> Self::CanonicalInput;
+
+    fn const_zst(self) -> Self::ValTree;
 }
 
 macro_rules! declare_lift_into {
@@ -671,15 +687,7 @@ impl<T, R> CollectAndApply<T, R> for T {
             return f(&[t0, t1, t2, t3, t4, t5]);
         };
 
-        let Some(t7) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6]);
-        };
-
-        let Some(t8) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6, t7]);
-        };
-
-        f(&[t0, t1, t2, t3, t4, t5, t6, t7, t8].into_iter().chain(iter).collect::<Vec<_>>())
+        f(&[t0, t1, t2, t3, t4, t5, t6].into_iter().chain(iter).collect::<Vec<_>>())
     }
 }
 
@@ -732,17 +740,7 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
         };
         let t6 = t6?;
 
-        let Some(t7) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6]));
-        };
-        let t7 = t7?;
-
-        let Some(t8) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6, t7]));
-        };
-        let t8 = t8?;
-
-        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6), Ok(t7), Ok(t8)]
+        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6)]
             .into_iter()
             .chain(iter)
             .collect::<Result<Vec<_>, _>>()?))
@@ -751,7 +749,7 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
 
 impl<I: Interner> search_graph::Cx for I {
     type Input = I::CanonicalInput;
-    type Result = (QueryResult<I>, AccessedOpaques<I>);
+    type Result = (QueryResult<I>, AccessedOpaques);
     type AmbiguityKind = Certainty;
 
     type DepNodeIndex = I::DepNodeIndex;
@@ -775,4 +773,9 @@ impl<I: Interner> search_graph::Cx for I {
     fn assert_evaluation_is_concurrent(&self) {
         self.assert_evaluation_is_concurrent()
     }
+}
+
+pub enum IncludeSizedImplicitBounds {
+    Yes,
+    No,
 }

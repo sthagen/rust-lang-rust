@@ -1,4 +1,3 @@
-#![cfg_attr(bootstrap, feature(unwrap_infallible))]
 #![feature(deref_patterns)]
 #![feature(macro_metavar_expr)]
 #![feature(rustc_private)]
@@ -108,8 +107,8 @@ use rustc_middle::mir::{AggregateKind, Operand, RETURN_PLACE, Rvalue, StatementK
 use rustc_middle::ty::adjustment::{Adjust, Adjustment, AutoBorrow, DerefAdjustKind, PointerCoercion};
 use rustc_middle::ty::layout::IntegerExt as _;
 use rustc_middle::ty::{
-    self as rustc_ty, Binder, BorrowKind, ClosureKind, EarlyBinder, GenericArgKind, GenericArgsRef, IntTy, Ty, TyCtxt,
-    TypeFlags, TypeVisitableExt as _, TypeckResults, UintTy, UpvarCapture,
+    self as rustc_ty, Binder, BorrowKind, ClosureKind, EarlyBinder, GenericArgKind, IntTy, Ty, TyCtxt, TypeFlags,
+    TypeVisitableExt as _, TypeckResults, UintTy, UpvarCapture,
 };
 use rustc_session::config::Input;
 use rustc_span::hygiene::{ExpnKind, MacroKind};
@@ -394,6 +393,36 @@ pub fn is_ty_alias(qpath: &QPath<'_>) -> bool {
     }
 }
 
+/// Checks if the given `Ty` is either an `impl Future` or async coroutine.
+pub fn ty_is_future<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> bool {
+    let Some(future_trait) = cx.tcx.lang_items().future_trait() else {
+        return false;
+    };
+
+    match *ty.kind() {
+        rustc_ty::Alias(_, alias) => {
+            if let rustc_ty::AliasTy {
+                kind: rustc_ty::Opaque { def_id },
+                args,
+                ..
+            } = alias
+                && let preds = cx.tcx.explicit_item_self_bounds(def_id)
+                && preds
+                    .iter_instantiated_copied(cx.tcx, args)
+                    .map(rustc_ty::Unnormalized::skip_normalization)
+                    .filter_map(|(p, _)| p.as_trait_clause())
+                    .any(|trait_pred| trait_pred.skip_binder().trait_ref.def_id == future_trait)
+            {
+                true
+            } else {
+                false
+            }
+        },
+        rustc_ty::Coroutine(def_id, _) | rustc_ty::CoroutineWitness(def_id, _) => cx.tcx.coroutine_is_async(def_id),
+        _ => false,
+    }
+}
+
 /// Checks if the `def_id` belongs to a function that is part of a trait impl.
 pub fn is_def_id_trait_method(cx: &LateContext<'_>, def_id: LocalDefId) -> bool {
     if let Node::Item(item) = cx.tcx.parent_hir_node(cx.tcx.local_def_id_to_hir_id(def_id))
@@ -633,9 +662,8 @@ pub fn is_default_equivalent_call(
             && did == repl_def_id
         {
             return true;
-        } else if block_data.statements.is_empty()
-            && let Some(term) = &block_data.terminator
-        {
+        } else if block_data.statements.is_empty() {
+            let term = &block_data.terminator;
             match &term.kind {
                 TerminatorKind::Call {
                     func: Operand::Constant(c),
@@ -1671,36 +1699,8 @@ pub fn clip(tcx: TyCtxt<'_>, u: u128, ity: UintTy) -> u128 {
     (u << amt) >> amt
 }
 
-/// Checks if an attribute is present.
-///
-/// NOTE: this does not work for most attributes:
-/// - parsed attributes: use `find_attr!` for these
-/// - tool attributes: these have multi-segmented names (and diagnostic attrs are parsed anyway)
-///
-/// At this time, these only work for lint attributes (allow, warn, etc)
-/// and derive helpers.
-///
-/// FIXME: remove after lint attributes are parsed
-pub fn has_attr(attrs: &[rustc_attr_ir::Attribute], symbol: Symbol) -> bool {
-    attrs.iter().any(|attr| attr.has_name(symbol))
-}
-
 pub fn has_repr_attr(cx: &LateContext<'_>, hir_id: HirId) -> bool {
     find_attr!(cx.tcx, hir_id, Repr { .. })
-}
-
-pub fn any_parent_has_attr(tcx: TyCtxt<'_>, node: HirId, symbol: Symbol) -> bool {
-    let mut prev_enclosing_node = None;
-    let mut enclosing_node = node;
-    while Some(enclosing_node) != prev_enclosing_node {
-        if has_attr(tcx.hir_attrs(enclosing_node), symbol) {
-            return true;
-        }
-        prev_enclosing_node = Some(enclosing_node);
-        enclosing_node = tcx.hir_get_parent_item(enclosing_node).into();
-    }
-
-    false
 }
 
 /// Checks if the given HIR node is inside an `impl` block with the `automatically_derived`
@@ -1709,6 +1709,11 @@ pub fn in_automatically_derived(tcx: TyCtxt<'_>, id: HirId) -> bool {
     tcx.hir_parent_owner_iter(id)
         .filter(|(_, node)| matches!(node, OwnerNode::Item(item) if matches!(item.kind, ItemKind::Impl(_))))
         .any(|(id, _)| find_attr!(tcx, id.def_id, AutomaticallyDerived))
+}
+
+/// Functions marked with these attributes must have an exact signature.
+pub fn requires_exact_signature(attrs: &[rustc_attr_ir::Attribute]) -> bool {
+    find_attr!(attrs, ProcMacro | ProcMacroAttribute | ProcMacroDerive { .. })
 }
 
 /// Checks if the given `DefId` matches the `libc` item.
@@ -2060,16 +2065,6 @@ pub fn is_expr_temporary_value(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
     })
 }
 
-pub fn std_or_core(cx: &LateContext<'_>) -> Option<&'static str> {
-    if is_no_core_crate(cx) {
-        None
-    } else if is_no_std_crate(cx) {
-        Some("core")
-    } else {
-        Some("std")
-    }
-}
-
 pub fn is_no_std_crate(cx: &LateContext<'_>) -> bool {
     find_attr!(cx.tcx, crate, NoStd)
 }
@@ -2125,7 +2120,7 @@ pub fn fn_def_id(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
 pub fn fn_def_id_with_node_args<'tcx>(
     cx: &LateContext<'tcx>,
     expr: &Expr<'_>,
-) -> Option<(DefId, GenericArgsRef<'tcx>)> {
+) -> Option<(DefId, rustc_ty::GenericArgs<'tcx>)> {
     let typeck = cx.typeck_results();
     match &expr.kind {
         ExprKind::MethodCall(..) => Some((
@@ -2813,8 +2808,6 @@ pub fn expr_use_sites<'tcx>(
                 | Node::TyPat(_)
                 | Node::NestedUseTree(_)
                 | Node::WherePredicate(_)
-                | Node::TestBinderForall(_)
-                | Node::TestBinderExists(_)
                 | Node::TestBinderBoundTypeConstraint(_) => {
                     // This shouldn't be possible to hit; the inner iterator should have
                     // been moved to the end before we hit any of these nodes.
@@ -3263,7 +3256,7 @@ pub fn get_path_from_caller_to_method_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     from: LocalDefId,
     method: DefId,
-    args: GenericArgsRef<'tcx>,
+    args: rustc_ty::GenericArgs<'tcx>,
 ) -> String {
     let assoc_item = tcx.associated_item(method);
     let def_id = assoc_item.container_id(tcx);
@@ -3276,7 +3269,12 @@ pub fn get_path_from_caller_to_method_type<'tcx>(
     }
 }
 
-fn get_path_to_ty<'tcx>(tcx: TyCtxt<'tcx>, from: LocalDefId, ty: Ty<'tcx>, args: GenericArgsRef<'tcx>) -> String {
+fn get_path_to_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    from: LocalDefId,
+    ty: Ty<'tcx>,
+    args: rustc_ty::GenericArgs<'tcx>,
+) -> String {
     match ty.kind() {
         rustc_ty::Adt(adt, _) => get_path_to_callee(tcx, from, adt.did()),
         // TODO these types need to be recursively resolved as well
@@ -3517,7 +3515,7 @@ pub fn expr_requires_coercion<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) -
                 v_def
                     .fields
                     .iter()
-                    .any(|field| field.ty(cx.tcx, generic_args).has_type_flags(TypeFlags::HAS_TY_PARAM))
+                    .any(|field| field.ty(cx.tcx, *generic_args).has_type_flags(TypeFlags::HAS_TY_PARAM))
             } else {
                 false
             }

@@ -215,7 +215,7 @@ pub struct Parser<'a> {
     // token. For example, capturing the `Vec<u8>` in `Option<Vec<u8>>`
     // requires us to unglue the trailing `>>` token. The `break_last_token`
     // field is used to track these tokens. They get appended to the captured
-    // stream when we evaluate a `LazyAttrTokenStream`.
+    // stream when we evaluate a `LazyTokenStream`.
     //
     // This value is always 0, 1, or 2. It can only reach 2 when splitting
     // `>>=` or `<<=`.
@@ -260,14 +260,12 @@ struct ClosureSpans {
     body: Span,
 }
 
-/// Controls how we capture tokens. Capturing can be expensive,
-/// so we try to avoid performing capturing in cases where
-/// we will never need an `AttrTokenStream`.
+/// Controls how we capture tokens. Capturing can be expensive, so we avoid it when possible.
 #[derive(Copy, Clone, Debug)]
 enum Capturing {
     /// We aren't performing any capturing - this is the default mode.
     No,
-    /// We are capturing tokens
+    /// We are capturing tokens.
     Yes,
 }
 
@@ -632,6 +630,15 @@ impl<'a> Parser<'a> {
         if !self.eat_keyword(exp) { self.unexpected() } else { Ok(()) }
     }
 
+    #[must_use]
+    pub(crate) fn eat_forced_keyword_noexpect(&mut self, kw: Symbol) -> bool {
+        if self.token.is_forced_keyword(kw) {
+            self.bump();
+            return true;
+        }
+        false
+    }
+
     /// Consume a sequence produced by a metavar expansion, if present.
     pub fn eat_metavar_seq<T>(
         &mut self,
@@ -876,6 +883,10 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         Err(mut expect_err) => {
+                            if !self.may_recover() {
+                                return Err(expect_err);
+                            }
+
                             let sp = self.prev_token.span.shrink_to_hi();
                             let token_str = pprust::token_kind_to_string(&exp.tok);
 
@@ -1094,7 +1105,7 @@ impl<'a> Parser<'a> {
     /// Parses a comma-separated sequence, including both delimiters.
     /// The function `f` must consume tokens until reaching the next separator or
     /// closing bracket.
-    pub fn parse_delim_comma_seq<T>(
+    fn parse_delim_comma_seq<T>(
         &mut self,
         open: ExpTokenPair,
         close: ExpTokenPair,
@@ -1122,7 +1133,8 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn inlined_bump_with(&mut self, (next_token, next_spacing): (Token, Spacing)) {
         // Update the current and previous tokens.
-        self.prev_token = mem::replace(&mut self.token, next_token);
+        self.prev_token = self.token;
+        self.token = next_token;
         self.token_spacing = next_spacing;
 
         // Diagnostics.
@@ -1344,7 +1356,7 @@ impl<'a> Parser<'a> {
     /// ```enbf
     /// FieldName = IntLit | Ident
     /// ```
-    pub fn parse_field_name(&mut self) -> PResult<'a, Ident> {
+    fn parse_field_name(&mut self) -> PResult<'a, Ident> {
         if let token::Literal(token::Lit { kind: token::Integer, symbol, suffix }) = self.token.kind
         {
             if let Some(suffix) = suffix {
@@ -1437,6 +1449,17 @@ impl<'a> Parser<'a> {
             self.bump();
             TokenTree::Token(self.prev_token, prev_spacing)
         }
+    }
+
+    /// Clone the enclosing [`TokenTree::Delimited`].
+    ///
+    /// Panics if outside delimiters.
+    ///
+    /// Temporary method, only to be used by the declarative macro parser.
+    //
+    // FIXME(@bal-e): Remove once macro parsing stops using it, or improve it.
+    pub fn clone_enclosing_delim(&self) -> TokenTree {
+        self.token_cursor.clone_enclosing_delim()
     }
 
     pub fn parse_tokens(&mut self) -> TokenStream {
@@ -1806,6 +1829,22 @@ impl<'a> Parser<'a> {
             return Some((lhs.span, err.emit_err()));
         }
         None
+    }
+
+    fn parse_internal_syntax<N>(
+        &mut self,
+        lo: Span,
+        dispatch: fn(Symbol) -> Option<fn(&mut Self) -> PResult<'a, N>>,
+    ) -> PResult<'a, Option<(Span, N)>> {
+        let Some((ident, IdentKind::ForcedKeyword)) = self.token.ident() else { return Ok(None) };
+        let Some(parse) = dispatch(ident.name) else { return Ok(None) };
+        self.bump();
+        self.expect(exp!(OpenParen))?;
+        let node = parse(self)?;
+        self.expect(exp!(CloseParen))?;
+        let span = lo.to(self.prev_token.span);
+        self.psess.gated_spans.gate(sym::internal_syntax, span);
+        Ok(Some((span, node)))
     }
 }
 

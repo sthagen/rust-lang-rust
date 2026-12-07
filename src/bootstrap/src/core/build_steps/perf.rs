@@ -71,12 +71,19 @@ impl PerfCommand {
 
 #[derive(Debug, Clone, clap::Parser)]
 struct SharedOpts {
-    /// Select the benchmarks that you want to run (separated by commas).
+    /// Only benchmarks that exactly match the given name(s) will be executed.
+    /// You can pass multiple names separated by commas.
+    #[clap(long, global = true, value_delimiter = ',')]
+    exact_match: Vec<String>,
+
+    /// Only benchmarks starting with the given prefix(es) will be executed.
+    /// You can pass multiple prefixes separated by commas.
     /// If unspecified, all benchmarks will be executed.
     #[clap(long, global = true, value_delimiter = ',')]
     include: Vec<String>,
 
-    /// Select the benchmarks matching a prefix in this comma-separated list that you don't want to run.
+    /// Benchmarks starting with the given prefix(es) will NOT be executed.
+    /// You can pass multiple prefixes separated by commas.
     #[clap(long, global = true, value_delimiter = ',')]
     exclude: Vec<String>,
 
@@ -88,9 +95,14 @@ struct SharedOpts {
         default_value = "Full,IncrFull,IncrUnchanged,IncrPatched"
     )]
     scenarios: Vec<Scenario>,
+
     /// Select the profiles that should be benchmarked.
     #[clap(long, global = true, value_delimiter = ',', default_value = "Check,Debug,Opt")]
     profiles: Vec<Profile>,
+
+    /// Purge previously computed benchmark results matching the given parameters.
+    #[clap(long, global = true)]
+    purge: bool,
 
     #[clap(long, global = true)]
     database_path: Option<String>,
@@ -149,20 +161,33 @@ impl Display for Scenario {
 
 /// Performs profiling using `rustc-perf` on a built version of the compiler.
 pub fn perf(builder: &Builder<'_>, args: &PerfArgs, trailing_args: &[String]) {
-    let collector = builder.ensure(RustcPerf {
-        compiler: builder.compiler(0, builder.config.host_target),
-        target: builder.config.host_target,
-    });
+    let mut cmd = if let Some(ref custom_rustc_perf_path) = builder.rustc_perf_path {
+        builder.info(&format!("using custom rustc_perf at `{}`", custom_rustc_perf_path.display()));
+        let mut cmd = command("cargo");
+        cmd.arg("run");
+        cmd.arg("--release");
+        cmd.args(["--bin", "collector"]);
+        cmd.arg("--");
+        cmd.current_dir(custom_rustc_perf_path);
+        cmd
+    } else {
+        let collector = builder.ensure(RustcPerf {
+            compiler: builder.compiler(0, builder.config.host_target),
+            target: builder.config.host_target,
+        });
+
+        let mut cmd = command(collector.tool_path);
+
+        // We need to set the working directory to `src/tools/rustc-perf`, so that it can find the directory
+        // with compile-time benchmarks.
+        cmd.current_dir(builder.src.join("src/tools/rustc-perf"));
+
+        cmd
+    };
 
     let rustc_perf_dir = builder.sess.tempdir().join("rustc-perf");
     let results_dir = rustc_perf_dir.join("results");
     builder.create_dir(&results_dir);
-
-    let mut cmd = command(collector.tool_path);
-
-    // We need to set the working directory to `src/tools/rustc-perf`, so that it can find the directory
-    // with compile-time benchmarks.
-    cmd.current_dir(builder.src.join("src/tools/rustc-perf"));
 
     let db_path = args
         .cmd
@@ -221,6 +246,7 @@ Consider setting `rust.debuginfo-level = 1` in `bootstrap.toml`."#);
             cmd.arg(prepare_rustc());
 
             apply_shared_opts(&mut cmd, opts);
+            apply_config_opts(&mut cmd, builder);
             cmd.args(trailing_args);
             cmd.run(builder);
 
@@ -232,7 +258,12 @@ Consider setting `rust.debuginfo-level = 1` in `bootstrap.toml`."#);
             cmd.arg("--id").arg(id);
             cmd.arg(prepare_rustc());
 
+            if opts.purge {
+                cmd.arg("--purge");
+            }
+
             apply_shared_opts(&mut cmd, opts);
+            apply_config_opts(&mut cmd, builder);
             cmd.args(trailing_args);
             cmd.run(builder);
         }
@@ -248,6 +279,9 @@ Consider setting `rust.debuginfo-level = 1` in `bootstrap.toml`."#);
 }
 
 fn apply_shared_opts(cmd: &mut BootstrapCommand, opts: &SharedOpts) {
+    if !opts.exact_match.is_empty() {
+        cmd.arg("--exact-match").arg(opts.exact_match.join(","));
+    }
     if !opts.include.is_empty() {
         cmd.arg("--include").arg(opts.include.join(","));
     }
@@ -265,5 +299,11 @@ fn apply_shared_opts(cmd: &mut BootstrapCommand, opts: &SharedOpts) {
     if !opts.frontend_threads.is_empty() {
         cmd.arg("--frontend-threads")
             .arg(opts.frontend_threads.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","));
+    }
+}
+
+fn apply_config_opts(cmd: &mut BootstrapCommand, builder: &Builder<'_>) {
+    if let Some(prepare_jobs) = builder.rustc_perf_prepare_jobs {
+        cmd.arg("--prepare-jobs").arg(prepare_jobs.to_string());
     }
 }

@@ -198,7 +198,7 @@ fn add_missing_ok_or_some(
 
     let variant_name = if Some(expected_enum) == core_result { "Ok" } else { "Some" };
 
-    let wrapped_actual_ty = expected_adt.ty(ctx.db()).instantiate([d.actual.clone()]);
+    let wrapped_actual_ty = expected_adt.ty(ctx.db()).instantiate(ctx.db(), [d.actual.clone()]);
 
     if !d.expected.could_unify_with(ctx.db(), &wrapped_actual_ty) {
         return None;
@@ -296,7 +296,7 @@ fn remove_unnecessary_wrapper(
         return None;
     }
 
-    let inner_type = variant.fields(db).first()?.ty(db).instantiate(d.actual.type_arguments());
+    let inner_type = variant.fields(db).first()?.ty(db).instantiate(db, d.actual.type_arguments());
     if !d.expected.could_unify_with(db, &inner_type) {
         return None;
     }
@@ -509,6 +509,59 @@ mod tests {
         check_diagnostics, check_diagnostics_with_disabled, check_fix, check_fix_with_disabled,
         check_has_fix, check_no_fix,
     };
+
+    #[test]
+    fn add_reference_when_tail_expr_of_block() {
+        check_fix(
+            r#"
+fn main() {
+    let a = 0;
+    let b = 1;
+    if false { &a } else { b$0 };
+}
+            "#,
+            r#"
+fn main() {
+    let a = 0;
+    let b = 1;
+    if false { &a } else { &b };
+}
+            "#,
+        );
+    }
+
+    #[test]
+    fn str_ref_to_owned_in_block() {
+        check_has_fix(
+            r#"
+struct String;
+fn main() {
+    if true { String } else { ""$0 };
+}
+            "#,
+            r#"
+struct String;
+fn main() {
+    if true { String } else { "".to_owned() };
+}
+            "#,
+        );
+
+        check_has_fix(
+            r#"
+struct String;
+fn main() {
+    if true { String } else { { ""$0 } };
+}
+            "#,
+            r#"
+struct String;
+fn main() {
+    if true { String } else { { "".to_owned() } };
+}
+            "#,
+        );
+    }
 
     #[test]
     fn missing_reference() {
@@ -2021,6 +2074,22 @@ fn test(_: Result<foo::T, baz::E>) {
     }
 
     #[test]
+    fn type_match_cfg_macros() {
+        check_diagnostics(
+            r#"
+//- minicore: cfg
+fn main() {
+    let _: bool = cfg!(true);
+    match true {
+        cfg!(true) => (),
+        false => (),
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
     fn regression_23313() {
         check_diagnostics(
             r#"
@@ -2038,6 +2107,35 @@ impl<const F: fn() -> ()> Wrapper<{
     }
 }
         "#,
+        );
+    }
+
+    #[test]
+    fn issue_23528() {
+        check_diagnostics(
+            r#"
+//- minicore: derive, clone
+pub struct Marker;
+
+trait AssocTrait {
+    type AssocItem;
+}
+
+struct Foo<T>(T);
+
+impl<T> AssocTrait for Foo<T> {
+    type AssocItem = T;
+}
+
+
+#[derive(Clone)]
+pub struct Holder(&'static <Foo<Marker> as AssocTrait>::AssocItem);
+
+
+pub fn clone_holder(holder: &Holder) -> Holder {
+    holder.clone()
+}
+"#,
         );
     }
 }

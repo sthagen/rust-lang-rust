@@ -5,6 +5,7 @@ fn allowed<F>(
     f3: fn(String, msg: String),
     f4: fn(msg: String, String),
     f5: fn(duplicate_name: bool, duplicate_name: bool),
+    //~^ WARN identifier `duplicate_name` is bound more than once in this parameter list
 ) { }
 
 
@@ -43,7 +44,10 @@ fn semantics<F>(
     restricted_pat6: fn(&true: ()),
     //~^ ERROR patterns aren't allowed in function pointer types
 
+    variadics: extern "C" fn(...),
+
     duplicate_names: fn(x: usize, x: usize),
+    //~^ WARN identifier `x` is bound more than once in this parameter list
 ) { }
 
 // Patterns are also syntactically rejected, but restricted patterns are not
@@ -72,6 +76,8 @@ fn syntax<F>(
     restricted_pat4: fn(false: ()),
     restricted_pat5: fn(&_: ()),
     restricted_pat6: fn(&true: ()),
+
+    variadics: extern "C" fn(...),
 ) { }
 
 struct Thing { a: bool, b: bool }

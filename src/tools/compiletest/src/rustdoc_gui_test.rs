@@ -33,10 +33,8 @@ impl RustdocGuiTestProps {
 
         let props = TestProps::from_file(test_file_path, None, &config);
 
-        let TestProps { mut compile_flags, run_flags, .. } = props;
-        // We don't want to pass `--edition=2015` in, which is being set by default by
-        // `TestProps::from_file`.
-        compile_flags.remove(0);
+        // FIXME: Why do we need to ignore the edition?
+        let TestProps { edition: _, compile_flags, run_flags, .. } = props;
         Self { compile_flags, run_flags }
     }
 }
@@ -64,6 +62,9 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         host_compile_lib_path: Utf8PathBuf::default(),
         target_run_lib_path: Utf8PathBuf::default(),
         rustc_path: Utf8PathBuf::default(),
+        rustc_lint_driver_path: None,
+        rustc_lint_driver_lib_path: None,
+        rustc_lint_driver_sysroot: None,
         cargo_path: Default::default(),
         stage0_rustc_path: Default::default(),
         run_make_support_rlib: Default::default(),
@@ -118,9 +119,11 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         verbose_run_make_subprocess_output: Default::default(),
         remote_test_client: Default::default(),
         compare_mode: Default::default(),
+        ignore_compare_mode_output: Default::default(),
         rustfix_coverage: Default::default(),
         has_enzyme: Default::default(),
         has_offload: Default::default(),
+        has_tpde: Default::default(),
         channel: Default::default(),
         git_hash: Default::default(),
         cc: Default::default(),

@@ -329,6 +329,15 @@ pub(crate) struct Config {
     /// bootstrap option `build.compiletest-allow-stage0=true` and specifying `--stage=0`.
     pub(crate) rustc_path: Utf8PathBuf,
 
+    /// Path to the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_path: Option<Utf8PathBuf>,
+
+    /// Path to the libdir for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_lib_path: Option<Utf8PathBuf>,
+
+    /// Path to the sysroot for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_sysroot: Option<Utf8PathBuf>,
+
     /// Path to a *staged* **host** platform cargo executable (unless stage 0 is forced). This
     /// staged `cargo` is only used within `run-make` test recipes during recipe run time (and is
     /// *not* used to compile the test recipes), and so must be staged as there may be differences
@@ -671,6 +680,9 @@ pub(crate) struct Config {
     /// model, different trait solver, different debugger, etc.).
     pub(crate) compare_mode: Option<CompareMode>,
 
+    /// UI tests whose output checks are disabled, keyed by test path and revision.
+    pub(crate) ignore_compare_mode_output: HashMap<Utf8PathBuf, HashSet<String>>,
+
     /// If true, this will generate a coverage file with UI test files that run `MachineApplicable`
     /// diagnostics but are missing `run-rustfix` annotations. The generated coverage file is
     /// created in `$test_suite_build_root/rustfix_missing_coverage.txt`
@@ -681,6 +693,9 @@ pub(crate) struct Config {
 
     /// Whether to run `offload` autodiff tests.
     pub(crate) has_offload: bool,
+
+    /// Whether to run tests with the `tpde` LLVM backend
+    pub(crate) has_tpde: bool,
 
     /// The current Rust channel info.
     ///
@@ -787,6 +802,12 @@ impl Config {
     pub(crate) const DEFAULT_PARALLEL_FRONTEND_THREADS: u32 = 1;
     pub(crate) const DEFAULT_ITERATION_COUNT: u32 = 1;
 
+    pub(crate) fn skip_output_checks(&self, file: &Utf8Path, revision: Option<&str>) -> bool {
+        self.ignore_compare_mode_output
+            .get(file)
+            .is_some_and(|revisions| revisions.contains(revision.unwrap_or_default()))
+    }
+
     /// FIXME: this run scheme is... confusing.
     pub(crate) fn run_enabled(&self) -> bool {
         self.run.unwrap_or_else(|| {
@@ -857,6 +878,10 @@ impl Config {
         // name, such as `wasm32-wasip1-threads`.
         if self.target.starts_with("wasm") {
             return self.target.contains("threads");
+        }
+        // UEFI targets don't have threads.
+        if self.target.contains("uefi") {
+            return false;
         }
         true
     }
@@ -1217,7 +1242,8 @@ pub(crate) fn query_rustc_output(
     };
     if !output.status.success() {
         fatal!(
-            "failed to run {command:?}\n--- stdout\n{}\n--- stderr\n{}",
+            "failed to run {command:?}\n{}\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
             String::from_utf8(output.stdout).unwrap(),
             String::from_utf8(output.stderr).unwrap(),
         );
@@ -1277,7 +1303,6 @@ pub(crate) fn expected_output_path(
 pub(crate) const UI_EXTENSIONS: &[&str] = &[
     UI_STDERR,
     UI_SVG,
-    UI_WINDOWS_SVG,
     UI_STDOUT,
     UI_FIXED,
     UI_RUN_STDERR,
@@ -1290,7 +1315,6 @@ pub(crate) const UI_EXTENSIONS: &[&str] = &[
 ];
 pub(crate) const UI_STDERR: &str = "stderr";
 pub(crate) const UI_SVG: &str = "svg";
-pub(crate) const UI_WINDOWS_SVG: &str = "windows.svg";
 pub(crate) const UI_STDOUT: &str = "stdout";
 pub(crate) const UI_FIXED: &str = "fixed";
 pub(crate) const UI_RUN_STDERR: &str = "run.stderr";

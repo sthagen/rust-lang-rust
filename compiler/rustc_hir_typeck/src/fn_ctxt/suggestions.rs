@@ -18,7 +18,6 @@ use rustc_hir::{
 use rustc_hir_analysis::hir_ty_lowering::HirTyLowerer;
 use rustc_hir_analysis::suggest_impl_trait;
 use rustc_middle::middle::stability::EvalResult;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_types_for_suggestion};
 use rustc_middle::ty::{
     self, Article, Binder, IsSuggestable, Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
@@ -284,7 +283,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let Some(iterator_item_id) = tcx
             .associated_items(iterator_trait_id)
-            .in_definition_order()
+            .named_items_in_definition_order()
             .find(|item| item.name() == sym::Item)
             .map(|item| item.def_id)
         else {
@@ -490,7 +489,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         {
             // Suggest removing any stray borrows (unless there's macro shenanigans involved).
             let inner_expr = expr.peel_borrows();
-            if !inner_expr.span.eq_ctxt(expr.span) {
+            if inner_expr.span.ctxt() != expr.span.ctxt() {
                 return false;
             }
             let borrow_removal_span = if inner_expr.hir_id == expr.hir_id {
@@ -892,9 +891,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     && let hir::ExprKind::If(_cond, _then, Some(_else)) = if_expr.kind
                     && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(if_expr.hir_id)
                     && let hir::StmtKind::Expr(_) = stmt.kind
-                    && self.is_next_stmt_expr_continuation(stmt.hir_id)
+                    && let Some((an, op)) = self.is_next_stmt_expr_continuation(stmt.hir_id)
                 {
-                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span));
+                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span, an, op));
                 } else {
                     err.span_suggestion(
                         expression.span.shrink_to_hi(),
@@ -922,7 +921,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     && let hir::ExprKind::If(_cond, _then, Some(_else)) = if_expr.kind
                     && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(if_expr.hir_id)
                     && let hir::StmtKind::Expr(_) = stmt.kind
-                    && self.is_next_stmt_expr_continuation(stmt.hir_id)
+                    && let Some((an, op)) = self.is_next_stmt_expr_continuation(stmt.hir_id)
                 {
                     // The error is pointing at an arm of an if-expression, and we want to get the
                     // `Span` of the whole if-expression for the suggestion. This only works for a
@@ -931,13 +930,16 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // wrapping in parentheses. We find the statement or expression following the
                     // `if` (`&& true`) and see if it is something that can reasonably be
                     // interpreted as a binop following an expression.
-                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span));
+                    err.subdiagnostic(ExprParenthesesNeeded::surrounding(stmt.span, an, op));
                 }
             }
         }
     }
 
-    pub(crate) fn is_next_stmt_expr_continuation(&self, hir_id: HirId) -> bool {
+    pub(crate) fn is_next_stmt_expr_continuation(
+        &self,
+        hir_id: HirId,
+    ) -> Option<(&'static str, &'static str)> {
         if let hir::Node::Block(b) = self.tcx.parent_hir_node(hir_id)
             && let mut stmts = b.stmts.iter().skip_while(|s| s.hir_id != hir_id)
             && let Some(_) = stmts.next() // The statement the statement that was passed in
@@ -954,9 +956,17 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 | hir::ExprKind::Err(_) = next.kind
         // prev_stmt + next
         {
-            true
+            Some(match next.kind {
+                hir::ExprKind::AddrOf(..) => {
+                    (hir::BinOpKind::BitAnd.article(), hir::BinOpKind::BitAnd.name())
+                }
+                hir::ExprKind::Unary(..) => {
+                    (hir::BinOpKind::Mul.article(), hir::BinOpKind::Mul.name())
+                }
+                _ => ("a", "binop"),
+            })
         } else {
-            false
+            None
         }
     }
 
@@ -1465,11 +1475,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expr: &hir::Expr<'_>,
     ) -> bool {
         let sp = self.tcx.sess.source_map().start_point(expr.span).with_parent(None);
-        if let Some(sp) =
+        if let Some((sp, op)) =
             self.tcx.sess.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
         {
             // `{ 42 } &&x` (#61475) or `{ 42 } && if x { 1 } else { 0 }`
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
             true
         } else {
             false
@@ -2303,7 +2313,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // If the field is from an external crate it must not be `doc(hidden)`.
             && (field.did.is_local() || !self.tcx.is_doc_hidden(field.did))
             // If the field is hygienic it must come from the same syntax context.
-            && self.tcx.def_ident_span(field.did).unwrap().normalize_to_macros_2_0().eq_ctxt(span)
+            && self.tcx.def_ident_span(field.did).unwrap().normalize_to_macros_2_0().ctxt() == span.ctxt()
     }
 
     pub(crate) fn suggest_missing_unwrap_expect(
@@ -2718,7 +2728,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // suggestions would be often wrong. So suppress the suggestion. See #145294.
                     if let (ty::Adt(exp_adt, _), ty::Adt(act_adt, _)) = (expected.kind(), expr_ty.kind())
                         && exp_adt.did() == act_adt.did()
-                        && sole_field.ty(self.tcx, args).skip_norm_wip().is_ty_var() {
+                        && sole_field.ty(self.tcx, *args).skip_norm_wip().is_ty_var() {
                             return None;
                     }
 
@@ -2735,13 +2745,15 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     let note_about_variant_field_privacy = (field_is_local && !field_is_accessible)
                         .then(|| " (its field is private, but it's local to this crate and its privacy can be changed)".to_string());
 
-                    let sole_field_ty = sole_field.ty(self.tcx, args).skip_norm_wip();
+                    let sole_field_ty = sole_field.ty(self.tcx, *args).skip_norm_wip();
                     if self.may_coerce(expr_ty, sole_field_ty) {
                         let variant_path = with_types_for_suggestion!(with_no_trimmed_paths!(
                             self.tcx.def_path_str(variant.def_id)
                         ));
                         // FIXME #56861: DRYer prelude filtering
-                        if let Some(path) = variant_path.strip_prefix("std::prelude::")
+                        if let Some(path) = variant_path
+                            .strip_prefix("std::prelude::")
+                            .or_else(|| variant_path.strip_prefix("core::prelude::"))
                             && let Some((_, path)) = path.split_once("::")
                         {
                             return Some((path.to_string(), variant.ctor_kind(), sole_field.name, note_about_variant_field_privacy));
@@ -2772,7 +2784,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let mut expr = expr;
                 while let hir::ExprKind::Block(block, _) = &expr.kind
                     && let Some(expr_) = &block.expr
-                    && expr_.span.eq_ctxt(expr.span)
+                    && expr_.span.ctxt() == expr.span.ctxt()
                 {
                     expr = expr_
                 }
@@ -3928,7 +3940,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         rhs_expr: &'tcx hir::Expr<'tcx>,
         lhs_expr: &'tcx hir::Expr<'tcx>,
     ) {
-        if let Some(partial_eq_def_id) = self.infcx.tcx.lang_items().eq_trait()
+        if let Some(partial_eq_def_id) = self.infcx.tcx.lang_items().partial_eq_trait()
             && self
                 .infcx
                 .type_implements_trait(partial_eq_def_id, [rhs_ty, lhs_ty], self.param_env)

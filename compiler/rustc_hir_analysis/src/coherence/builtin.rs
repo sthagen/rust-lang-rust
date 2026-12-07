@@ -476,10 +476,8 @@ pub(crate) fn reborrow_info<'tcx>(
     let source = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
     let trait_ref = tcx.impl_trait_ref(impl_did).instantiate_identity().skip_norm_wip();
 
-    if trait_impl_lifetime_params_count(tcx, impl_did) != 1 {
-        return Err(tcx
-            .dcx()
-            .emit_err(diagnostics::CoerceSharedNotSingleLifetimeParam { span, trait_name }));
+    if trait_impl_lifetime_params_count(tcx, impl_did) == 0 {
+        return Err(tcx.dcx().emit_err(diagnostics::ReborrowNoLifetimes { span, trait_name }));
     }
 
     assert_eq!(trait_ref.def_id, reborrow_trait);
@@ -496,20 +494,12 @@ pub(crate) fn reborrow_info<'tcx>(
         }
     };
 
-    let lifetimes_count = generic_lifetime_params_count(args);
     let data_fields = collect_reborrow_data_fields(tcx, def, args);
 
-    if lifetimes_count != 1 {
-        let item = tcx.hir_expect_item(impl_did);
-        let _span = if let ItemKind::Impl(hir::Impl { of_trait: Some(of_trait), .. }) = &item.kind {
-            of_trait.trait_ref.path.span
-        } else {
-            tcx.def_span(impl_did)
-        };
-
-        return Err(tcx.dcx().emit_err(diagnostics::CoerceSharedMulti { span, trait_name }));
+    let lifetimes_count = generic_lifetime_params_count(args.as_slice());
+    if lifetimes_count == 0 {
+        return Err(tcx.dcx().emit_err(diagnostics::ReborrowNoLifetimes { span, trait_name }));
     }
-
     if data_fields.is_empty() {
         return Ok(());
     }
@@ -517,6 +507,7 @@ pub(crate) fn reborrow_info<'tcx>(
     let ocx = ObligationCtxt::new_with_diagnostics(&infcx);
     // We've found some data fields. They must all be either be Copy or Reborrow.
     for mut field in data_fields {
+        field.ty.error_reported()?;
         field.ty = ocx
             .deeply_normalize(
                 &traits::ObligationCause::misc(field.span, impl_did),
@@ -524,15 +515,17 @@ pub(crate) fn reborrow_info<'tcx>(
                 Unnormalized::new_wip(field.ty),
             )
             .map_err(|errors| infcx.err_ctxt().report_fulfillment_errors(errors))?;
-        if field_type_is_reborrow(
-            tcx,
-            &infcx,
-            reborrow_trait,
-            impl_did,
-            param_env,
-            field.ty,
-            field.span,
-        ) {
+        if !field_is_static_mut_ref(field.declared_ty)
+            && field_type_is_reborrow(
+                tcx,
+                &infcx,
+                reborrow_trait,
+                impl_did,
+                param_env,
+                field.ty,
+                field.span,
+            )
+        {
             // Field implements Reborrow, check remaining fields.
             continue;
         }
@@ -570,13 +563,14 @@ struct ReborrowDataField<'tcx> {
     ident: Ident,
     name: Symbol,
     ty: Ty<'tcx>,
+    declared_ty: Ty<'tcx>,
     span: Span,
 }
 
 fn collect_reborrow_data_fields<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: ty::AdtDef<'tcx>,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> Vec<ReborrowDataField<'tcx>> {
     def.non_enum_variant()
         .fields
@@ -587,12 +581,29 @@ fn collect_reborrow_data_fields<'tcx>(
                 ident: field.ident(tcx),
                 name: field.name,
                 ty,
+                declared_ty: tcx.type_of(field.did).instantiate_identity().skip_norm_wip(),
                 span: tcx.def_span(field.did),
             })
         })
         .collect()
 }
 
+/// Whether the declared field type is literally `&'static mut T`.
+///
+/// This is an early diagnostic improvement, not a soundness requirement.
+/// We deliberately inspect the declared type without normalization or
+/// substitution, so projections and effectively static lifetime parameters
+/// are not necessarily rejected here. Borrow checking must handle those
+/// cases independently.
+//
+// FIXME(#145612): Determine the desired coherence rules for effectively
+// static mutable reference fields.
+fn field_is_static_mut_ref(declared_ty: Ty<'_>) -> bool {
+    matches!(
+        declared_ty.kind(),
+        ty::Ref(region, _, ty::Mutability::Mut) if region.is_static()
+    )
+}
 fn field_type_is_reborrow<'tcx>(
     tcx: TyCtxt<'tcx>,
     infcx: &InferCtxt<'tcx>,

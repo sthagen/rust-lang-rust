@@ -1,6 +1,6 @@
 //! This module provides a MIR interpreter, which is used in const eval.
 
-use std::{borrow::Cow, cell::RefCell, fmt::Write, iter, mem, ops::Range};
+use std::{borrow::Cow, cell::RefCell, iter, mem, ops::Range};
 
 use base_db::{Crate, target::TargetLoadError};
 use either::Either;
@@ -12,10 +12,7 @@ use hir_def::{
     lang_item::LangItems,
     layout::{TagEncoding, Variants},
     resolver::{HasResolver, ValueNs},
-    signatures::{
-        EnumSignature, FunctionSignature, StaticFlags, StaticSignature, StructFlags,
-        StructSignature, TraitSignature,
-    },
+    signatures::{EnumSignature, StaticFlags, StaticSignature, StructFlags, StructSignature},
 };
 use hir_expand::{InFile, mod_path::path};
 use la_arena::ArenaMap;
@@ -41,7 +38,6 @@ use crate::{
     CallableDefId, ComplexMemoryMap, InferBodyId, InferenceResult, MemoryMap, ParamEnvAndCrate,
     consteval::{self, ConstEvalError, try_const_usize},
     db::{GeneralConstId, HirDatabase, InternedClosureId},
-    display::{ClosureStyle, DisplayTarget, HirDisplay},
     infer::PointerCast,
     layout::{Layout, LayoutError, RustcEnumVariantIdx},
     method_resolution::{is_dyn_method, lookup_impl_const},
@@ -62,8 +58,6 @@ use super::{
 };
 
 mod shim;
-#[cfg(test)]
-mod tests;
 
 macro_rules! from_bytes {
     ($ty:tt, $value:expr) => {
@@ -375,148 +369,6 @@ pub enum MirEvalError<'db> {
     CoerceUnsizedError(StoredTy),
     /// These should not occur, usually indicates a bug in mir lowering.
     InternalError(Box<str>),
-}
-
-impl MirEvalError<'_> {
-    pub fn pretty_print(
-        &self,
-        f: &mut String,
-        db: &dyn HirDatabase,
-        span_formatter: impl Fn(FileId, TextRange) -> String,
-        display_target: DisplayTarget,
-    ) -> std::result::Result<(), std::fmt::Error> {
-        writeln!(f, "Mir eval error:")?;
-        let mut err = self;
-        while let MirEvalError::InFunction(e, stack) = err {
-            err = e;
-            for (func, span, def) in stack.iter().take(30).rev() {
-                match func {
-                    Either::Left(func) => {
-                        let function_name = FunctionSignature::of(db, *func);
-                        writeln!(
-                            f,
-                            "In function {} ({:?})",
-                            function_name.name.display(db, display_target.edition),
-                            func
-                        )?;
-                    }
-                    Either::Right(closure) => {
-                        writeln!(f, "In {closure:?}")?;
-                    }
-                }
-                let (source_map, self_param_syntax) = match *def {
-                    InferBodyId::DefWithBodyId(def) => {
-                        let body = &Body::with_source_map(db, def).1;
-                        (&**body, body.self_param_syntax())
-                    }
-                    InferBodyId::AnonConstId(def) => {
-                        let store = ExpressionStore::with_source_map(db, def.loc(db).owner).1;
-                        (store, None)
-                    }
-                };
-                let span: InFile<SyntaxNodePtr> = match *span {
-                    MirSpan::ExprId(e) => match source_map.expr_syntax(e) {
-                        Ok(s) => s.map(|it| it.into()),
-                        Err(_) => continue,
-                    },
-                    MirSpan::PatId(p) => match source_map.pat_syntax(p) {
-                        Ok(s) => s.map(|it| it.syntax_node_ptr()),
-                        Err(_) => continue,
-                    },
-                    MirSpan::BindingId(b) => {
-                        match source_map
-                            .patterns_for_binding(b)
-                            .iter()
-                            .find_map(|p| source_map.pat_syntax(*p).ok())
-                        {
-                            Some(s) => s.map(|it| it.syntax_node_ptr()),
-                            None => continue,
-                        }
-                    }
-                    MirSpan::SelfParam => match self_param_syntax {
-                        Some(s) => s.map(|it| it.syntax_node_ptr()),
-                        None => continue,
-                    },
-                    MirSpan::Unknown => continue,
-                };
-                let file_id = span.file_id.original_file(db);
-                let text_range = span.value.text_range();
-                writeln!(f, "{}", span_formatter(file_id.file_id(db), text_range))?;
-            }
-        }
-        match err {
-            MirEvalError::InFunction(..) => unreachable!(),
-            MirEvalError::LayoutError(err, ty) => {
-                write!(
-                    f,
-                    "Layout for type `{}` is not available due {err:?}",
-                    ty.as_ref()
-                        .display(db, display_target)
-                        .with_closure_style(ClosureStyle::ClosureWithId)
-                )?;
-            }
-            MirEvalError::MirLowerError(func, err) => {
-                let function_name = FunctionSignature::of(db, *func);
-                let self_ = match func.lookup(db).container {
-                    ItemContainerId::ImplId(impl_id) => Some({
-                        db.impl_self_ty(impl_id)
-                            .instantiate_identity()
-                            .skip_norm_wip()
-                            .display(db, display_target)
-                            .to_string()
-                    }),
-                    ItemContainerId::TraitId(it) => Some(
-                        TraitSignature::of(db, it)
-                            .name
-                            .display(db, display_target.edition)
-                            .to_string(),
-                    ),
-                    _ => None,
-                };
-                writeln!(
-                    f,
-                    "MIR lowering for function `{}{}{}` ({:?}) failed due:",
-                    self_.as_deref().unwrap_or_default(),
-                    if self_.is_some() { "::" } else { "" },
-                    function_name.name.display(db, display_target.edition),
-                    func
-                )?;
-                err.pretty_print(f, db, span_formatter, display_target)?;
-            }
-            MirEvalError::ConstEvalError(name, err) => {
-                MirLowerError::ConstEvalError((**name).into(), err.clone()).pretty_print(
-                    f,
-                    db,
-                    span_formatter,
-                    display_target,
-                )?;
-            }
-            MirEvalError::UndefinedBehavior(_)
-            | MirEvalError::TargetDataLayoutNotAvailable(_)
-            | MirEvalError::Panic(_)
-            | MirEvalError::MirLowerErrorForClosure(_, _)
-            | MirEvalError::TypeIsUnsized(_, _)
-            | MirEvalError::NotSupported(_)
-            | MirEvalError::InvalidConst
-            | MirEvalError::ExecutionLimitExceeded
-            | MirEvalError::StackOverflow
-            | MirEvalError::CoerceUnsizedError(_)
-            | MirEvalError::InternalError(_)
-            | MirEvalError::InvalidVTableId(_) => writeln!(f, "{err:?}")?,
-        }
-        Ok(())
-    }
-
-    pub fn is_panic(&self) -> Option<&str> {
-        let mut err = self;
-        while let MirEvalError::InFunction(e, _) = err {
-            err = e;
-        }
-        match err {
-            MirEvalError::Panic(msg) => Some(msg),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Debug for MirEvalError<'_> {
@@ -1260,7 +1112,9 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                     ty = z;
                     let size = if ty.is_str() {
                         if *op != BinOp::Eq {
-                            never!("Only eq is builtin for `str`");
+                            return Err(MirEvalError::NotSupported(
+                                "Only eq is builtin for `str`".to_owned(),
+                            ));
                         }
                         let ls = from_bytes!(usize, &lc[self.ptr_size()..self.ptr_size() * 2]);
                         let rs = from_bytes!(usize, &rc[self.ptr_size()..self.ptr_size() * 2]);
@@ -1647,15 +1501,22 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 }
                 CastKind::IntToFloat => {
                     let current_ty = self.operand_ty(operand, locals)?;
-                    let is_signed = matches!(current_ty.kind(), TyKind::Int(_)).into();
-                    let value = pad16(self.eval_operand(operand, locals)?.get(self)?, is_signed);
-                    let value = i128::from_le_bytes(value);
+                    let is_signed = matches!(current_ty.kind(), TyKind::Int(_));
+                    let value =
+                        pad16(self.eval_operand(operand, locals)?.get(self)?, is_signed.into());
+                    let value = u128::from_le_bytes(value);
                     let TyKind::Float(target_ty) = target_ty.as_ref().kind() else {
                         not_supported!("invalid int to float cast");
                     };
                     match target_ty {
-                        rustc_type_ir::FloatTy::F32 => Owned((value as f32).to_le_bytes().to_vec()),
-                        rustc_type_ir::FloatTy::F64 => Owned((value as f64).to_le_bytes().to_vec()),
+                        rustc_type_ir::FloatTy::F32 => {
+                            let value = if is_signed { value as i128 as f32 } else { value as f32 };
+                            Owned(value.to_le_bytes().to_vec())
+                        }
+                        rustc_type_ir::FloatTy::F64 => {
+                            let value = if is_signed { value as i128 as f64 } else { value as f64 };
+                            Owned(value.to_le_bytes().to_vec())
+                        }
                         rustc_type_ir::FloatTy::F16 | rustc_type_ir::FloatTy::F128 => {
                             not_supported!("unstable floating point type f16 and f128");
                         }
@@ -1679,7 +1540,9 @@ impl<'a, 'db> Evaluator<'a, 'db> {
             return Ok(0);
         };
         match &layout.variants {
-            Variants::Empty => unreachable!(),
+            Variants::Empty => Err(MirEvalError::UndefinedBehavior(
+                "reading the discriminant of an uninhabited enum".to_owned(),
+            )),
             Variants::Single { index } => {
                 let r =
                     self.const_eval_discriminant(e.enum_variants(self.db).variants[index.0].0)?;
@@ -2247,7 +2110,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 self.stack.copy_within(src..src + r.size, dst)
             }
             (Heap(dst), Heap(src)) => {
-                if self.stack.len() < src + r.size || self.stack.len() < dst + r.size {
+                if self.heap.len() < src + r.size || self.heap.len() < dst + r.size {
                     return Err(oob());
                 }
                 self.heap.copy_within(src..src + r.size, dst)
@@ -2900,7 +2763,6 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                     ty,
                 };
                 let generics_for_target = GenericArgs::new_from_iter(
-                    self.interner(),
                     generic_args
                         .iter()
                         .enumerate()
@@ -3363,6 +3225,32 @@ macro_rules! int_bit_shifts {
     };
 }
 
+macro_rules! wrapping_int_bit_shifts {
+    ( [ $op:ident ] $( $int_ty:ident )+ ) => {
+        fn $op(self, amount: Self) -> Option<Self> {
+            // Wrapping shifts only use the low bits of the shift count.
+            let amount = amount.as_u128()? as u32;
+            Some(match self {
+                $( Self::$int_ty(this) => Self::$int_ty(this.$op(amount)), )+
+            })
+        }
+    };
+}
+
+macro_rules! overflowing_int_op {
+    ( [ $op:ident ] $( $int_ty:ident )+ ) => {
+        fn $op(self, other: Self) -> (Self, bool) {
+            match (self, other) {
+                $( (Self::$int_ty(a), Self::$int_ty(b)) => {
+                    let (value, overflow) = a.$op(b);
+                    (Self::$int_ty(value), overflow)
+                }, )+
+                _ => panic!("incompatible integer types"),
+            }
+        }
+    };
+}
+
 macro_rules! unchecked_int_op {
     ( [ $name:ident, $op:tt ]  $( $int_ty:ident )+ ) => {
         fn $name(self, other: Self) -> Self {
@@ -3416,14 +3304,31 @@ impl IntValue {
         for_each_int_type! { m, [] }
     }
 
+    fn as_u128(self) -> Option<u128> {
+        macro_rules! m {
+            ( [] $( $int_ty:ident )+ ) => {
+                match self {
+                    $( Self::$int_ty(v) => v.try_into().ok() ),+
+                }
+            };
+        }
+        for_each_int_type! { m, [] }
+    }
+
     for_each_int_type!(checked_int_op, [checked_add]);
     for_each_int_type!(checked_int_op, [checked_sub]);
     for_each_int_type!(checked_int_op, [checked_div]);
     for_each_int_type!(checked_int_op, [checked_rem]);
     for_each_int_type!(checked_int_op, [checked_mul]);
 
+    for_each_int_type!(overflowing_int_op, [overflowing_add]);
+    for_each_int_type!(overflowing_int_op, [overflowing_sub]);
+    for_each_int_type!(overflowing_int_op, [overflowing_mul]);
+
     for_each_int_type!(int_bit_shifts, [checked_shl]);
     for_each_int_type!(int_bit_shifts, [checked_shr]);
+    for_each_int_type!(wrapping_int_bit_shifts, [wrapping_shl]);
+    for_each_int_type!(wrapping_int_bit_shifts, [wrapping_shr]);
 }
 
 impl std::ops::BitAnd for IntValue {

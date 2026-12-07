@@ -14,7 +14,7 @@ pub use self::alignment::{most_packed_projection, place_unalignment};
 pub use self::check_validity_requirement::check_validity_requirement;
 pub(crate) use self::check_validity_requirement::validate_scalar_in_layout;
 pub use self::compare_types::{relate_types, sub_types};
-pub use self::type_name::type_name;
+pub use self::type_name::{type_name, type_name_and_path};
 
 /// Classify whether an operator is "left-homogeneous", i.e., the LHS has the
 /// same type as the result.
@@ -79,14 +79,16 @@ pub fn context_spans(tcx: TyCtxt<'_>, span: Span, def_id: DefId) -> Vec<Span> {
             | DefKind::Static { .. },
         )
         | (DefKind::AssocConst | DefKind::AssocFn | DefKind::AssocTy, _)
-            if span.eq_ctxt(instance_span) && span.eq_ctxt(parent_span) =>
+            if span.ctxt() == instance_span.ctxt() && span.ctxt() == parent_span.ctxt() =>
         {
             vec![instance_span, parent_span]
         }
-        (_, DefKind::Variant) if span.eq_ctxt(instance_span) && span.eq_ctxt(parent_span) => {
+        (_, DefKind::Variant)
+            if span.ctxt() == instance_span.ctxt() && span.ctxt() == parent_span.ctxt() =>
+        {
             vec![instance_span, parent_span, tcx.def_span(tcx.parent(parent)).shrink_to_lo()]
         }
-        (DefKind::Const | DefKind::Static { .. }, _) if span.eq_ctxt(instance_span) => {
+        (DefKind::Const | DefKind::Static { .. }, _) if span.ctxt() == instance_span.ctxt() => {
             vec![instance_span]
         }
         _ => vec![],

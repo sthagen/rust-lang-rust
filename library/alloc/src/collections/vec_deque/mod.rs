@@ -22,6 +22,7 @@ use core::ops::{Index, IndexMut, Range, RangeBounds};
 use core::{fmt, ptr, slice};
 
 use crate::alloc::{Allocator, AllocatorNightly, Global};
+use crate::collections::retain::retain_raw;
 use crate::collections::{TryReserveError, TryReserveErrorKind};
 use crate::raw_vec::RawVec;
 use crate::vec::Vec;
@@ -1480,8 +1481,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
 
         // SAFETY:
         // * Any slice passed to `drop_in_place` is valid; the second case has
-        //   `len <= front.len()` and returning on `len > self.len()` ensures
-        //   `begin <= back.len()` in the first case
+        //   `len <= front.len()` and returning on `len >= self.len()` ensures
+        //   `begin < back.len()` in the first case
         // * The head of the VecDeque is moved before calling `drop_in_place`,
         //   so no value is dropped twice if `drop_in_place` panics
         unsafe {
@@ -1804,8 +1805,9 @@ impl<T, A: Allocator> VecDeque<T, A> {
     /// assert_eq!(deque.len(), 1);
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
+    #[rustc_const_stable(feature = "const_vec_deque_len", since = "1.101.0")]
     #[rustc_confusables("length", "size")]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.len
     }
 
@@ -1822,7 +1824,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
     /// assert!(!deque.is_empty());
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
-    pub fn is_empty(&self) -> bool {
+    #[rustc_const_stable(feature = "const_vec_deque_len", since = "1.101.0")]
+    pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -2868,38 +2871,16 @@ impl<T, A: Allocator> VecDeque<T, A> {
     /// assert_eq!(buf, [3, 5]);
     /// ```
     #[stable(feature = "vec_retain_mut", since = "1.61.0")]
-    pub fn retain_mut<F>(&mut self, mut f: F)
+    pub fn retain_mut<F>(&mut self, f: F)
     where
         F: FnMut(&mut T) -> bool,
     {
-        let len = self.len;
-        let mut idx = 0;
-        let mut cur = 0;
-
-        // Stage 1: All values are retained.
-        while cur < len {
-            if !f(&mut self[cur]) {
-                cur += 1;
-                break;
-            }
-            cur += 1;
-            idx += 1;
-        }
-        // Stage 2: Swap retained value into current idx.
-        while cur < len {
-            if !f(&mut self[cur]) {
-                cur += 1;
-                continue;
-            }
-
-            self.swap(idx, cur);
-            cur += 1;
-            idx += 1;
-        }
-        // Stage 3: Truncate all values after idx.
-        if cur != idx {
-            self.truncate(idx);
-        }
+        let (buf, head, cap) = (self.ptr(), self.head.as_index(), self.capacity());
+        let front_len = cmp::min(cap - head, self.len());
+        // SAFETY: Initialized elements are splitted into two regions,
+        // `head..head + front_len` and `0..self.len - front_len`.
+        // Specify `SINGLE_REGION` false because `front_len` might not equal `self.len`.
+        unsafe { retain_raw::<false, _, _>(buf.add(head), front_len, buf, &mut self.len, f) }
     }
 
     // Double the buffer size. This method is inline(never), so we expect it to only
@@ -3031,7 +3012,7 @@ impl<T, A: Allocator> VecDeque<T, A> {
         let head_len = cap - head.as_index();
 
         // tail <= head < capacity
-        // head cannot be <= capacity, because we know that VecDeque is non-empty, since it is not
+        // head cannot be >= capacity, because we know that VecDeque is non-empty, since it is not
         // contiguous at this point
         let tail = WrappedIndex::from_arbitrary_number(len - head_len);
         let tail_len = tail.as_index();

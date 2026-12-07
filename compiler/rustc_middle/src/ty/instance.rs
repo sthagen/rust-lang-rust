@@ -16,8 +16,8 @@ use crate::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use crate::ty::normalize_erasing_regions::NormalizationError;
 use crate::ty::print::{FmtPrinter, Print};
 use crate::ty::{
-    self, AssocContainer, EarlyBinder, GenericArgs, GenericArgsRef, Ty, TyCtxt, TypeFoldable,
-    TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor,
+    self, AssocContainer, EarlyBinder, GenericArgs, Ty, TyCtxt, TypeFoldable, TypeSuperVisitable,
+    TypeVisitable, TypeVisitableExt, TypeVisitor,
 };
 
 /// An `InstanceKind` along with the args that are needed to substitute the instance.
@@ -32,7 +32,7 @@ use crate::ty::{
 #[derive(StableHash, Lift, TypeFoldable, TypeVisitable)]
 pub struct Instance<'tcx> {
     pub def: InstanceKind<'tcx>,
-    pub args: GenericArgsRef<'tcx>,
+    pub args: GenericArgs<'tcx>,
 }
 
 /// Describes why a `ReifyShim` was created. This is needed to distinguish a ReifyShim created to
@@ -182,7 +182,7 @@ pub enum ShimKind<'tcx> {
     /// Automatically generated for all potentially higher-ranked `fn(I) -> R` types.
     ///
     /// The `DefId` is for `FnPtr::as_ptr`, the `Ty` is the type `T`.
-    FnPtrAsPtr(DefId, Ty<'tcx>),
+    FnAddrAsPtr(DefId, Ty<'tcx>),
 
     /// Compiler-generated `<T as FnPtr>::from_ptr` implementation.
     ///
@@ -190,6 +190,22 @@ pub enum ShimKind<'tcx> {
     ///
     /// The `DefId` is for `FnPtr::from_ptr`, the `Ty` is the type `T`.
     FnPtrFromPtr(DefId, Ty<'tcx>),
+
+    /// Compiler-generated `<T as FnStatic>::INSTANCE` implementation.
+    ///
+    /// Automatically generated for all function definition and closure types that do not capture
+    /// any variables.
+    ///
+    /// The `DefId` is for `FnStatic::INSTANCE`, the `Ty` is the type `T`.
+    FnStaticInstance(DefId, Ty<'tcx>),
+
+    /// Compiler-generated `<T as FnStatic>::as_ptr` implementation.
+    ///
+    /// Automatically generated for all function definition and closure types that do not capture
+    /// any variables.
+    ///
+    /// The `DefId` is for `FnStatic::as_ptr`, the `Ty` is the type `T`.
+    FnStaticAsPtr(DefId, Ty<'tcx>),
 
     /// `core::future::async_drop::async_drop_in_place::<'_, T>`.
     ///
@@ -351,8 +367,10 @@ impl<'tcx> ShimKind<'tcx> {
             }
             | ShimKind::DropGlue(def_id, _)
             | ShimKind::Clone(def_id, _)
-            | ShimKind::FnPtrAsPtr(def_id, _)
+            | ShimKind::FnAddrAsPtr(def_id, _)
             | ShimKind::FnPtrFromPtr(def_id, _)
+            | ShimKind::FnStaticInstance(def_id, _)
+            | ShimKind::FnStaticAsPtr(def_id, _)
             | ShimKind::FutureDropPoll(def_id, _, _)
             | ShimKind::AsyncDropGlue(def_id, _)
             | ShimKind::AsyncDropGlueCtor(def_id, _) => def_id,
@@ -374,7 +392,9 @@ impl<'tcx> ShimKind<'tcx> {
             | ShimKind::ConstructCoroutineInClosure { .. }
             | ShimKind::DropGlue(..)
             | ShimKind::Clone(..)
-            | ShimKind::FnPtrAsPtr(..)
+            | ShimKind::FnAddrAsPtr(..)
+            | ShimKind::FnStaticInstance(..)
+            | ShimKind::FnStaticAsPtr(..)
             | ShimKind::FnPtrFromPtr(..) => None,
         }
     }
@@ -395,8 +415,10 @@ impl<'tcx> ShimKind<'tcx> {
             ShimKind::Clone(..)
             | ShimKind::ThreadLocal(..)
             | ShimKind::FnPtr(..)
-            | ShimKind::FnPtrAsPtr(..)
+            | ShimKind::FnAddrAsPtr(..)
             | ShimKind::FnPtrFromPtr(..)
+            | ShimKind::FnStaticInstance(..)
+            | ShimKind::FnStaticAsPtr(..)
             | ShimKind::DropGlue(_, Some(_))
             | ShimKind::FutureDropPoll(..)
             | ShimKind::AsyncDropGlue(_, _) => false,
@@ -481,7 +503,7 @@ fn resolve_async_drop_poll<'tcx>(mut cor_ty: Ty<'tcx>) -> Instance<'tcx> {
                         first_cor,
                         cor_ty,
                     )),
-                    args: proxy_args,
+                    args: *proxy_args,
                 };
             }
         } else {
@@ -495,12 +517,12 @@ fn resolve_async_drop_poll<'tcx>(mut cor_ty: Ty<'tcx>) -> Instance<'tcx> {
                         first_cor,
                         cor_ty,
                     )),
-                    args: proxy_args,
+                    args: *proxy_args,
                 };
             } else {
                 return Instance {
                     def: ty::InstanceKind::Shim(ShimKind::AsyncDropGlue(poll_def_id, cor_ty)),
-                    args: child_args,
+                    args: *child_args,
                 };
             }
         }
@@ -516,7 +538,7 @@ impl<'tcx> Instance<'tcx> {
     /// this function should probably use [`Instance::expect_resolve`], or if run
     /// in a polymorphic environment or within a lint (that may encounter ambiguity)
     /// [`Instance::try_resolve`] instead.
-    pub fn new_raw(def_id: DefId, args: GenericArgsRef<'tcx>) -> Instance<'tcx> {
+    pub fn new_raw(def_id: DefId, args: GenericArgs<'tcx>) -> Instance<'tcx> {
         assert!(
             !args.has_escaping_bound_vars(),
             "args of instance {def_id:?} has escaping bound vars: {args:?}"
@@ -573,7 +595,7 @@ impl<'tcx> Instance<'tcx> {
         tcx: TyCtxt<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         def_id: DefId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
     ) -> Result<Option<Instance<'tcx>>, ErrorGuaranteed> {
         assert_matches!(
             tcx.def_kind(def_id),
@@ -614,7 +636,7 @@ impl<'tcx> Instance<'tcx> {
         tcx: TyCtxt<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         def_id: DefId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         span: Span,
     ) -> Instance<'tcx> {
         // We compute the span lazily, to avoid unnecessary query calls.
@@ -656,7 +678,7 @@ impl<'tcx> Instance<'tcx> {
         tcx: TyCtxt<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         def_id: DefId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
         debug!("resolve(def_id={:?}, args={:?})", def_id, args);
         // Use either `resolve_closure` or `resolve_for_vtable`
@@ -705,7 +727,7 @@ impl<'tcx> Instance<'tcx> {
         tcx: TyCtxt<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         def_id: DefId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         span: Span,
     ) -> Instance<'tcx> {
         debug!("resolve_for_vtable(def_id={:?}, args={:?})", def_id, args);
@@ -785,7 +807,7 @@ impl<'tcx> Instance<'tcx> {
     pub fn resolve_closure(
         tcx: TyCtxt<'tcx>,
         def_id: DefId,
-        args: ty::GenericArgsRef<'tcx>,
+        args: ty::GenericArgs<'tcx>,
         requested_kind: ty::ClosureKind,
     ) -> Instance<'tcx> {
         let actual_kind = args.as_closure().kind();
@@ -833,7 +855,7 @@ impl<'tcx> Instance<'tcx> {
     pub fn fn_once_adapter_instance(
         tcx: TyCtxt<'tcx>,
         closure_did: DefId,
-        args: ty::GenericArgsRef<'tcx>,
+        args: ty::GenericArgs<'tcx>,
     ) -> Instance<'tcx> {
         let fn_once = tcx.require_lang_item(LangItem::FnOnce, DUMMY_SP);
         let call_once = tcx
@@ -864,7 +886,7 @@ impl<'tcx> Instance<'tcx> {
         tcx: TyCtxt<'tcx>,
         trait_item_id: DefId,
         trait_id: DefId,
-        rcvr_args: ty::GenericArgsRef<'tcx>,
+        rcvr_args: ty::GenericArgs<'tcx>,
     ) -> Option<Instance<'tcx>> {
         let ty::Coroutine(coroutine_def_id, args) = *rcvr_args.type_at(0).kind() else {
             return None;
@@ -936,7 +958,7 @@ impl<'tcx> Instance<'tcx> {
     /// This function returns `Some(args)` in the former case and `None` otherwise -- i.e., if
     /// this function returns `None`, then the MIR body does not require instantiation during
     /// codegen.
-    fn args_for_mir_body(&self) -> Option<GenericArgsRef<'tcx>> {
+    fn args_for_mir_body(&self) -> Option<GenericArgs<'tcx>> {
         self.def.has_polymorphic_mir_body().then_some(self.args)
     }
 

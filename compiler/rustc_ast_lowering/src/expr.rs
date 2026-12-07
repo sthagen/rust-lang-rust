@@ -6,7 +6,7 @@ use rustc_ast::node_id::NodeMap;
 use rustc_ast::visit::{Visitor, walk_expr};
 use rustc_ast::*;
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_attr_ir::target::Target;
+use rustc_attr_ir::target::AstTarget;
 use rustc_errors::msg;
 use rustc_hir as hir;
 use rustc_hir::HirId;
@@ -16,11 +16,12 @@ use rustc_session::diagnostics::report_lit_error;
 use rustc_span::{
     ByteSymbol, DUMMY_SP, DesugaringKind, Ident, Span, Spanned, Symbol, respan, span_bug, sym,
 };
-use thin_vec::{ThinVec, thin_vec};
+use smallvec::SmallVec;
+use thin_vec::ThinVec;
 mod closure;
 
 use crate::diagnostics::{
-    AsyncCoroutinesNotSupported, AwaitOnlyInAsyncFnAndBlocks,
+    AddressOfTemporaryTaken, AsyncCoroutinesNotSupported, AwaitOnlyInAsyncFnAndBlocks,
     FunctionalRecordUpdateDestructuringAssignment, InclusiveRangeWithNoEnd,
     InvalidLegacyConstGenericArg, MatchArmWithNoBody, MoveExprOnlyInSupportedContexts,
     NestedMoveExprWithoutEnclosingContext, NeverPatternWithBody, NeverPatternWithGuard,
@@ -137,7 +138,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
             .and_then(|state| state.as_ref())
             .map_or(0, |state| state.occurrences.len());
         let ident = Ident::from_str_and_span(&format!("__move_expr_{index}"), move_kw_span);
-        let (pat, binding) = self.pat_ident(inner.span, ident);
+        let (pat, binding) = self.pat_ident_binding_mode(inner.span, ident, hir::BindingMode::MUT);
         let Some(state) = self.move_expr_bindings.last_mut().and_then(|state| state.as_mut())
         else {
             span_bug!(move_kw_span, "`move(...)` lowered without a closure-like body state");
@@ -188,7 +189,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
             // Evaluate the expression inside `move(...)` before creating the
             // closure/coroutine and store it in a synthetic local:
             // `|| move(foo).bar` becomes roughly
-            // `let __move_expr_0 = foo; || __move_expr_0.bar`.
+            // `let mut __move_expr_0 = foo; || __move_expr_0.bar`.
             let expr = initializers[&occurrence.id];
             // This state has already been popped, so a nested `move(...)` in
             // the initializer is recorded by the immediately enclosing
@@ -231,7 +232,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
                     let old_attrs =
                         self.curr_owner.attrs.get(&ex.hir_id.local_id).copied().unwrap_or(&[]);
                     let new_attrs = self
-                        .lower_attrs_vec(&e.attrs, e.span, ex.hir_id, Target::from_expr(e), None)
+                        .lower_attrs_vec(&e.attrs, e.span, ex.hir_id, AstTarget::Expression(e))
                         .into_iter()
                         .chain(old_attrs.iter().cloned());
                     let new_attrs = &*self.arena.alloc_from_iter(new_attrs);
@@ -255,7 +256,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
         }
 
         let expr_hir_id = self.lower_node_id(e.id);
-        self.lower_attrs(expr_hir_id, &e.attrs, e.span, Target::from_expr(e));
+        self.lower_attrs(expr_hir_id, &e.attrs, e.span, AstTarget::Expression(e));
 
         let kind = match &e.kind {
             ExprKind::Array(exprs) => hir::ExprKind::Array(self.lower_exprs(exprs)),
@@ -480,8 +481,8 @@ impl<'hir> LoweringContext<'_, 'hir> {
             ExprKind::Continue(opt_label) => {
                 hir::ExprKind::Continue(self.lower_jump_destination(e.id, *opt_label))
             }
-            ExprKind::Ret(e) => {
-                let expr = e.as_ref().map(|x| self.lower_expr(x));
+            ExprKind::Ret(box_e) => {
+                let expr = box_e.as_ref().map(|x| self.lower_expr(x));
                 self.checked_return(expr)
             }
             ExprKind::Yeet(sub_expr) => self.lower_expr_yeet(e.span, sub_expr.as_deref()),
@@ -500,6 +501,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
                 ),
                 self.arena.alloc_from_iter(fields.iter().map(|&ident| self.lower_ident(ident))),
             ),
+            ExprKind::RawHandle(place) => self.lower_place_expr(expr_hir_id, span, place),
             ExprKind::Struct(se) => {
                 let rest = match se.rest {
                     StructRest::Base(ref e) => hir::StructTailExpr::Base(self.lower_expr(e)),
@@ -544,13 +546,76 @@ impl<'hir> LoweringContext<'_, 'hir> {
 
             ExprKind::MacCall(_) => panic!("{:?} shouldn't exist here", e.span),
 
-            ExprKind::GcaMacro(expr) => {
+            ExprKind::Gca(expr) => {
                 let e = self.emit_bad_gca_macro(e.span, expr, "expression");
                 hir::ExprKind::Err(e)
             }
         };
 
         hir::Expr { hir_id: expr_hir_id, kind, span }
+    }
+
+    fn lower_place_expr(
+        &mut self,
+        expr_hir_id: HirId,
+        span: Span,
+        mut e: &Expr,
+    ) -> hir::ExprKind<'hir> {
+        let mut projs = SmallVec::<[_; 2]>::new();
+        let (qself, path, path_span, root_id) = loop {
+            match &e.kind {
+                ExprKind::Paren(inner) => e = inner,
+                ExprKind::Field(base, ident) => {
+                    projs.push(hir::PlaceExprKind::Field(
+                        self.lower_ident(*ident),
+                        self.lower_span(e.span),
+                    ));
+                    e = base;
+                }
+                ExprKind::Unary(UnOp::Deref, base) => {
+                    projs.push(hir::PlaceExprKind::Deref(self.lower_span(e.span)));
+                    e = base;
+                }
+                ExprKind::Path(qself, path) => {
+                    break (qself, path, self.lower_span(e.span), e.id);
+                }
+                ExprKind::Err(guar) => return hir::ExprKind::Err(*guar),
+                _ => {
+                    let guar = self.dcx().emit_err(AddressOfTemporaryTaken { span: e.span });
+                    let bad_expr = self.lower_expr(e);
+                    // Lower to `{ bad_expr; <error> }` so inner definitions (`Closure`,
+                    // `AnonConst`, local `Item`) are not orphaned from `curr_owner.children`.
+                    let stmt_id = self.next_id();
+                    let expr_err = self.expr(span, hir::ExprKind::Err(guar));
+                    return hir::ExprKind::Block(
+                        self.block_all(
+                            span,
+                            arena_vec![self; hir::Stmt {
+                                hir_id: stmt_id,
+                                kind: hir::StmtKind::Semi(bad_expr),
+                                span: bad_expr.span,
+                            }],
+                            Some(self.arena.alloc(expr_err)),
+                        ),
+                        None,
+                    );
+                }
+            }
+        };
+        if let Some(traits) = self.curr_owner.owner.trait_map.get(&root_id) {
+            self.curr_owner.trait_map.insert(expr_hir_id.local_id, *traits);
+        }
+        let path = self.lower_qpath(
+            root_id,
+            qself,
+            path,
+            ParamMode::Optional,
+            AllowReturnTypeNotation::No,
+            ImplTraitContext::Disallowed(ImplTraitPosition::Path),
+            None,
+        );
+        let projections = self.arena.alloc_from_iter(projs.into_iter().rev());
+        hir::ExprKind::RawHandle(self.arena.alloc(hir::PlaceExpr { path, path_span, projections }))
     }
 
     pub(crate) fn lower_const_block(&mut self, c: &AnonConst) -> hir::ConstBlock {
@@ -795,7 +860,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
         let guard = arm.guard.as_ref().map(|guard| self.lower_expr(&guard.cond));
         let hir_id = self.next_id();
         let span = self.lower_span(arm.span);
-        self.lower_attrs(hir_id, &arm.attrs, arm.span, Target::Arm);
+        self.lower_attrs(hir_id, &arm.attrs, arm.span, AstTarget::Arm(arm));
         let is_never_pattern = pat.is_never_pattern();
         // We need to lower the body even if it's unneeded for never pattern in match,
         // ensure that we can get HirId for DefId if need (issue #137708).
@@ -805,6 +870,12 @@ impl<'hir> LoweringContext<'_, 'hir> {
         {
             body
         } else {
+            let remove_span = if arm.span.ctxt() == arm.pat.span.ctxt() {
+                arm.span.with_lo(arm.pat.span.hi())
+            } else {
+                // This will remove the never pattern too, but that is syntactically correct.
+                arm.span
+            };
             // Either `body.is_none()` or `is_never_pattern` here.
             if !is_never_pattern {
                 if self.tcx.features().never_patterns() {
@@ -813,9 +884,9 @@ impl<'hir> LoweringContext<'_, 'hir> {
                     self.dcx().emit_err(MatchArmWithNoBody { span, suggestion });
                 }
             } else if let Some(body) = &arm.body {
-                self.dcx().emit_err(NeverPatternWithBody { span: body.span });
+                self.dcx().emit_err(NeverPatternWithBody { span: body.span, remove_span });
             } else if let Some(g) = &arm.guard {
-                self.dcx().emit_err(NeverPatternWithGuard { span: g.span() });
+                self.dcx().emit_err(NeverPatternWithGuard { span: g.span(), remove_span });
             }
 
             // We add a fake `loop {}` arm body so that it typecks to `!`. The mir lowering of never
@@ -1659,7 +1730,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
 
     fn lower_expr_field(&mut self, f: &ExprField) -> hir::ExprField<'hir> {
         let hir_id = self.lower_node_id(f.id);
-        self.lower_attrs(hir_id, &f.attrs, f.span, Target::ExprField);
+        self.lower_attrs(hir_id, &f.attrs, f.span, AstTarget::ExprField(f));
         hir::ExprField {
             hir_id,
             ident: self.lower_ident(f.ident),
@@ -1926,20 +1997,21 @@ impl<'hir> LoweringContext<'_, 'hir> {
         //
         // Also, add the attributes to the outer returned expr node.
         let expr = self.expr_drop_temps_mut(for_span, match_expr);
-        self.lower_attrs(expr.hir_id, &e.attrs, e.span, Target::from_expr(e));
+        self.lower_attrs(expr.hir_id, &e.attrs, e.span, AstTarget::Expression(e));
         expr
     }
 
     /// Desugar `ExprKind::Try` from: `<expr>?` into:
     /// ```ignore (pseudo-rust)
     /// match Try::branch(<expr>) {
-    ///     ControlFlow::Continue(val) => #[allow(unreachable_code)] val,,
+    ///     ControlFlow::Continue(val) => val,
     ///     ControlFlow::Break(residual) =>
-    ///         #[allow(unreachable_code)]
-    ///         // If there is an enclosing `try {...}`:
-    ///         break 'catch_target Residual::into_try_type(residual),
+    ///         // If there is an enclosing homogeneous `try {...}`:
+    ///         break 'catch_target residual_into_try_type(residual),
+    ///         // If there is an enclosing heterogeneous`try {...}`:
+    ///         break 'catch_target FromResidual::from_residual(residual),
     ///         // Otherwise:
-    ///         return Try::from_residual(residual),
+    ///         return FromResidual::from_residual(residual),
     /// }
     /// ```
     fn lower_expr_try(&mut self, span: Span, sub_expr: &Expr) -> hir::ExprKind<'hir> {
@@ -1967,21 +2039,16 @@ impl<'hir> LoweringContext<'_, 'hir> {
             )
         };
 
-        let attrs: AttrVec = thin_vec![self.unreachable_code_attr(try_span)];
-
-        // `ControlFlow::Continue(val) => #[allow(unreachable_code)] val,`
+        // `ControlFlow::Continue(val) => val,`
         let continue_arm = {
             let val_ident = Ident::with_dummy_span(sym::val);
             let (val_pat, val_pat_nid) = self.pat_ident(span, val_ident);
             let val_expr = self.expr_ident(span, val_ident, val_pat_nid);
-            self.lower_attrs(val_expr.hir_id, &attrs, span, Target::Expression);
             let continue_pat = self.pat_cf_continue(unstable_span, val_pat);
             self.arm(continue_pat, val_expr, try_span)
         };
 
-        // `ControlFlow::Break(residual) =>
-        //     #[allow(unreachable_code)]
-        //     return Try::from_residual(residual),`
+        // `ControlFlow::Break(residual) => <return or break> <constructor>(residual),`
         let break_arm = {
             let residual_ident = Ident::with_dummy_span(sym::residual);
             let (residual_local, residual_local_nid) = self.pat_ident(try_span, residual_ident);
@@ -2016,7 +2083,6 @@ impl<'hir> LoweringContext<'_, 'hir> {
                 let ret_expr = self.checked_return(Some(from_residual_expr));
                 self.arena.alloc(self.expr(try_span, ret_expr))
             };
-            self.lower_attrs(ret_expr.hir_id, &attrs, span, Target::Expression);
 
             let break_pat = self.pat_cf_break(try_span, residual_local);
             self.arm(break_pat, ret_expr, try_span)
@@ -2356,18 +2422,6 @@ impl<'hir> LoweringContext<'_, 'hir> {
             span: self.lower_span(span),
             body: expr,
         }
-    }
-
-    /// `#[allow(unreachable_code)]`
-    pub(super) fn unreachable_code_attr(&mut self, span: Span) -> Attribute {
-        let attr = attr::mk_attr_nested_word(
-            &self.tcx.sess.psess.attr_id_generator,
-            AttrStyle::Outer,
-            sym::allow,
-            sym::unreachable_code,
-            span,
-        );
-        attr
     }
 }
 

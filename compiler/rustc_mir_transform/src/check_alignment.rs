@@ -1,5 +1,6 @@
 use rustc_abi::Align;
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::thin_vec::ThinVec;
 use rustc_index::IndexVec;
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::visit::PlaceContext;
@@ -42,7 +43,7 @@ fn insert_alignment_check<'tcx>(
     pointee_ty: Ty<'tcx>,
     _context: PlaceContext,
     local_decls: &mut IndexVec<Local, LocalDecl<'tcx>>,
-    stmts: &mut Vec<Statement<'tcx>>,
+    stmts: &mut ThinVec<Statement<'tcx>>,
     source_info: SourceInfo,
 ) -> PointerCheck<'tcx> {
     // Cast the pointer to a *const ().
@@ -58,8 +59,12 @@ fn insert_alignment_check<'tcx>(
 
     // Get the alignment of the pointee
     let align_def_id = tcx.require_lang_item(LangItem::AlignOf, source_info.span);
-    let alignment =
-        Operand::unevaluated_constant(tcx, align_def_id, &[pointee_ty.into()], source_info.span);
+    let alignment = Operand::unevaluated_constant(
+        tcx,
+        align_def_id,
+        tcx.mk_args(&[pointee_ty.into()]),
+        source_info.span,
+    );
 
     // Subtract 1 from the alignment to get the alignment mask
     let alignment_mask =

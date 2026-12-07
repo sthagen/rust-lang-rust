@@ -429,8 +429,9 @@ pub(crate) fn format_expr(
         | ast::ExprKind::Type(..)
         | ast::ExprKind::IncludedBytes(..)
         | ast::ExprKind::OffsetOf(..)
+        | ast::ExprKind::RawHandle(..)
         | ast::ExprKind::UnsafeBinderCast(..)
-        | ast::ExprKind::GcaMacro(..) => {
+        | ast::ExprKind::Gca(..) => {
             // These don't normally occur in the AST because macros aren't expanded. However,
             // rustfmt tries to parse macro arguments when formatting macros, so it's not totally
             // impossible for rustfmt to come across one of these nodes when formatting a file.
@@ -1371,13 +1372,31 @@ pub(crate) fn rewrite_literal(
         token::LitKind::Str => rewrite_string_lit(context, span, shape),
         token::LitKind::Integer => rewrite_int_lit(context, token_lit, span, shape),
         token::LitKind::Float => rewrite_float_lit(context, token_lit, span, shape),
-        _ => wrap_str(
-            context.snippet(span).to_owned(),
-            context.config.max_width(),
-            context.config.tab_spaces(),
-            shape,
-        )
-        .max_width_error(shape.width, span),
+        token::LitKind::Bool
+        | token::LitKind::Byte
+        | token::LitKind::ByteStr
+        | token::LitKind::ByteStrRaw(_)
+        | token::LitKind::Char
+        | token::LitKind::CStr
+        | token::LitKind::CStrRaw(_)
+        | token::LitKind::StrRaw(_)
+        | token::LitKind::Err(_) => {
+            // token::LitKind::Bool is true or false
+            // token::LitKind::Byte is b''
+            // token::LitKind::ByteStr is b""
+            // token::LitKind::ByteStrRaw(_) is br"" or br#""#
+            // token::LitKind::Char is ''
+            // token::LitKind::CStr is c""
+            // token::LitKind::CStrRaw(_) is cr"" or cr#""#
+            // token::LitKind::StrRaw(_) is r"" or r#""#
+            wrap_str(
+                context.snippet(span).to_owned(),
+                context.config.max_width(),
+                context.config.tab_spaces(),
+                shape,
+            )
+            .max_width_error(shape.width, span)
+        }
     }
 }
 
@@ -1681,9 +1700,13 @@ pub(crate) fn rewrite_paren(
         pre_comment = rewrite_missing_comment(pre_span, shape, context)?;
         post_comment = rewrite_missing_comment(post_span, shape, context)?;
 
-        // Remove nested parens if there are no comments.
+        // Remove nested parens if there are no comments and no attributes.
         if let ast::ExprKind::Paren(ref subsubexpr) = subexpr.kind {
-            if remove_nested_parens && pre_comment.is_empty() && post_comment.is_empty() {
+            if remove_nested_parens
+                && pre_comment.is_empty()
+                && post_comment.is_empty()
+                && subexpr.attrs.is_empty()
+            {
                 span = subexpr.span;
                 subexpr = subsubexpr;
                 continue;

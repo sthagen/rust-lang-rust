@@ -155,7 +155,9 @@ pub(super) struct DestinationPropagation;
 
 impl<'tcx> crate::MirPass<'tcx> for DestinationPropagation {
     fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
-        PassPolicy::optional(ctx.mir_opt_level() >= 2)
+        PassPolicy::optional(
+            ctx.mir_opt_level() >= 2 && !ctx.opts.unstable_opts.mir_move_elimination,
+        )
     }
 
     #[tracing::instrument(level = "trace", skip(self, tcx, body))]
@@ -599,7 +601,7 @@ fn save_as_intervals<'tcx>(
         // Setup the new block.
         state.start_block(&entry_states[block]);
 
-        let term = block_data.terminator();
+        let term = &block_data.terminator;
 
         // Ensure we have a non-zero live range even for dead stores. This is done by marking all
         // the written-to locals as live in the second half of the statement.

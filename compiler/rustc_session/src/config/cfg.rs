@@ -154,7 +154,8 @@ pub(crate) fn disallow_cfgs(sess: &Session, user_cfgs: &Cfg) {
             | (sym::target_has_reliable_f16b, None | Some(_))
             | (sym::target_has_reliable_f128, None | Some(_))
             | (sym::target_has_reliable_f128_math, None | Some(_))
-            | (sym::target_thread_local, None) => disallow(cfg, "--target"),
+            | (sym::target_thread_local, None)
+            | (sym::target_c_int, None | Some(_)) => disallow(cfg, "--target"),
             (sym::fmt_debug, None | Some(_)) => disallow(cfg, "-Z fmt-debug"),
             _ => {}
         }
@@ -269,14 +270,18 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
         sess.dcx().emit_fatal(err);
     });
     let mut has_atomic = false;
+    let (min_atomic_width, max_atomic_width) = {
+        let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+        sess.target.atomic_widths(cpu)
+    };
     for (i, align) in [
-        (8, layout.i8_align),
+        (8, Align::ONE),
         (16, layout.i16_align),
         (32, layout.i32_align),
         (64, layout.i64_align),
         (128, layout.i128_align),
     ] {
-        if i >= sess.target.min_atomic_width() && i <= sess.target.max_atomic_width() {
+        if i >= min_atomic_width && i <= max_atomic_width {
             if !has_atomic {
                 has_atomic = true;
                 if sess.is_nightly_build() {
@@ -297,12 +302,16 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
             };
             insert_atomic(sym::integer(i), align);
             if sess.target.pointer_width as u64 == i {
-                insert_atomic(sym::ptr, layout.pointer_align().abi);
+                insert_atomic(sym::ptr, layout.pointer_align());
             }
         }
     }
 
-    if !sess.target.singlethread(&sess.internal_target_features) {
+    if sess.is_nightly_build() {
+        ins_sym!(sym::target_c_int, sess.target.c_int.int_ty_sym());
+    }
+
+    if !sess.target.singlethread(&sess.rust_target_features) {
         ins_none!(sym::target_has_threads);
     }
 
@@ -417,6 +426,8 @@ impl CheckCfg {
                 .chain(rustc_target::target_features::RUSTC_SPECIFIC_FEATURES.iter().cloned())
                 .map(Symbol::intern),
         );
+
+        ins!(sym::target_c_int, empty_values).extend([sym::i16, sym::i32]);
 
         // sym::target_*
         {

@@ -8,7 +8,7 @@ use std::fs;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::sync::Lock;
-use rustc_hir::def_id::{DefId, DefIndex, LOCAL_CRATE, StableCrateId};
+use rustc_hir::def_id::{DefId, DefIndex, DefPathHash, LOCAL_CRATE, StableCrateId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::codec::{TyDecoder, TyEncoder};
@@ -20,15 +20,15 @@ use rustc_span::{
     bug,
 };
 
-pub(crate) struct OffloadManifestEncoder<'a, 'tcx> {
-    encoder: FileEncoder<'a>,
+pub(crate) struct OffloadManifestEncoder<'tcx> {
+    encoder: FileEncoder,
     type_shorthands: FxHashMap<Ty<'tcx>, usize>,
     predicate_shorthands: FxHashMap<ty::PredicateKind<'tcx>, usize>,
     tcx: TyCtxt<'tcx>,
 }
 
-impl<'a, 'tcx> OffloadManifestEncoder<'a, 'tcx> {
-    pub(crate) fn new(path: &'a std::path::Path, tcx: TyCtxt<'tcx>) -> std::io::Result<Self> {
+impl<'tcx> OffloadManifestEncoder<'tcx> {
+    pub(crate) fn new(path: &std::path::Path, tcx: TyCtxt<'tcx>) -> std::io::Result<Self> {
         let encoder = FileEncoder::new(path)?;
         Ok(OffloadManifestEncoder {
             encoder,
@@ -43,7 +43,9 @@ impl<'a, 'tcx> OffloadManifestEncoder<'a, 'tcx> {
     }
 }
 
-impl<'a, 'tcx> Encoder for OffloadManifestEncoder<'a, 'tcx> {
+impl<'tcx> Encoder for OffloadManifestEncoder<'tcx> {
+    const DETERMINISTIC_HASH_MAP_ENCODE: bool = true;
+
     fn emit_usize(&mut self, v: usize) {
         self.encoder.emit_usize(v);
     }
@@ -85,7 +87,11 @@ impl<'a, 'tcx> Encoder for OffloadManifestEncoder<'a, 'tcx> {
     }
 }
 
-impl<'a, 'tcx> SpanEncoder for OffloadManifestEncoder<'a, 'tcx> {
+impl<'tcx> SpanEncoder for OffloadManifestEncoder<'tcx> {
+    fn def_path_hasher(&self) -> impl Fn(DefId) -> DefPathHash {
+        self.tcx.prelocked_def_path_hasher()
+    }
+
     fn encode_span(&mut self, _span: Span) {
         // Spans are not needed in the manifest, encode a dummy span.
         self.emit_usize(0);
@@ -119,8 +125,8 @@ impl<'a, 'tcx> SpanEncoder for OffloadManifestEncoder<'a, 'tcx> {
         self.tcx.stable_crate_id(crate_num).encode(self);
     }
 
-    fn encode_def_index(&mut self, def_index: rustc_span::def_id::DefIndex) {
-        def_index.as_u32().encode(self);
+    fn encode_def_index(&mut self, _: rustc_span::def_id::DefIndex) {
+        panic!("encode def id instead")
     }
 
     fn encode_def_id(&mut self, def_id: rustc_span::def_id::DefId) {
@@ -131,7 +137,7 @@ impl<'a, 'tcx> SpanEncoder for OffloadManifestEncoder<'a, 'tcx> {
     }
 }
 
-impl<'a, 'tcx> TyEncoder<'tcx> for OffloadManifestEncoder<'a, 'tcx> {
+impl<'tcx> TyEncoder<'tcx> for OffloadManifestEncoder<'tcx> {
     const CLEAR_CROSS_CRATE: bool = true;
 
     fn position(&self) -> usize {
@@ -150,11 +156,6 @@ impl<'a, 'tcx> TyEncoder<'tcx> for OffloadManifestEncoder<'a, 'tcx> {
         // AllocIds are not expected in the manifest.
     }
 }
-
-const UNRESOLVED_DEF_ID: DefId = DefId {
-    krate: rustc_span::def_id::CrateNum::MAX,
-    index: rustc_span::def_id::DefIndex::from_u32(0),
-};
 
 /// Decoder used to read the offload monomorphization manifest.
 pub(crate) struct OffloadManifestDecoder<'a, 'tcx> {
@@ -287,8 +288,7 @@ impl<'a, 'tcx> BlobDecoder for OffloadManifestDecoder<'a, 'tcx> {
     }
 
     fn decode_def_index(&mut self) -> rustc_span::def_id::DefIndex {
-        let v = self.read_u32();
-        rustc_span::def_id::DefIndex::from_u32(v)
+        panic!("can't decode def indices as we do not encode them")
     }
 
     fn decode_local_def_id(&mut self) -> rustc_hir::def_id::LocalDefId {
@@ -323,8 +323,14 @@ impl<'a, 'tcx> SpanDecoder for OffloadManifestDecoder<'a, 'tcx> {
         let crate_name: String = Decodable::decode(self);
         let crate_name = Symbol::intern(&crate_name);
         let def_path_str: String = Decodable::decode(self);
+        let item = (crate_name, def_path_str);
         let map = self.get_or_build_def_path_map();
-        map.get(&(crate_name, def_path_str)).copied().unwrap_or(UNRESOLVED_DEF_ID)
+        map.get(&item).copied().unwrap_or_else(|| {
+            self.tcx.dcx().emit_fatal(crate::diagnostics::OffloadItemResolveError {
+                krate: item.0,
+                def_path: item.1,
+            })
+        })
     }
 
     fn decode_attr_id(&mut self) -> rustc_ast::AttrId {

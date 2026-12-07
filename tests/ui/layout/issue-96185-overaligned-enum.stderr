@@ -1,8 +1,6 @@
 error: layout_of(Aligned1) = Layout {
            size: Size(8 bytes),
-           align: AbiAlign {
-               abi: Align(8 bytes),
-           },
+           align: Align(8 bytes),
            backend_repr: Memory {
                sized: true,
            },
@@ -17,13 +15,13 @@ error: layout_of(Aligned1) = Layout {
            largest_niche: Some(
                Niche {
                    offset: Size(0 bytes),
-                   value: u8,
+                   value: bool,
                    valid_range: 0..=1,
                },
            ),
            uninhabited: false,
            variants: Multiple {
-               tag: u8 is 0..=1,
+               tag: bool is 0..=1,
                tag_encoding: Direct,
                tag_field: 0,
                variants: [
@@ -53,21 +51,19 @@ error: layout_of(Aligned1) = Layout {
                Align(8 bytes),
            ),
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
-  --> $DIR/issue-96185-overaligned-enum.rs:9:1
+  --> $DIR/issue-96185-overaligned-enum.rs:8:1
    |
 LL | pub enum Aligned1 {
    | ^^^^^^^^^^^^^^^^^
 
 error: layout_of(Aligned2) = Layout {
            size: Size(1 bytes),
-           align: AbiAlign {
-               abi: Align(1 bytes),
-           },
+           align: Align(1 bytes),
            backend_repr: Scalar(
-               u8 is 0..=1,
+               bool is 0..=1,
            ),
            fields: Arbitrary {
                offsets: [
@@ -80,13 +76,13 @@ error: layout_of(Aligned2) = Layout {
            largest_niche: Some(
                Niche {
                    offset: Size(0 bytes),
-                   value: u8,
+                   value: bool,
                    valid_range: 0..=1,
                },
            ),
            uninhabited: false,
            variants: Multiple {
-               tag: u8 is 0..=1,
+               tag: bool is 0..=1,
                tag_encoding: Direct,
                tag_field: 0,
                variants: [
@@ -116,10 +112,10 @@ error: layout_of(Aligned2) = Layout {
                Align(1 bytes),
            ),
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
-  --> $DIR/issue-96185-overaligned-enum.rs:17:1
+  --> $DIR/issue-96185-overaligned-enum.rs:16:1
    |
 LL | pub enum Aligned2 {
    | ^^^^^^^^^^^^^^^^^

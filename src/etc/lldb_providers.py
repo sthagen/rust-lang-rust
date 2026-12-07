@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from enum import Flag, auto
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Dict,
+    Final,
+    Generator,
+    List,
+    Optional,
+    Tuple,
+)
+from weakref import WeakValueDictionary
 
 from lldb import (
     SBData,
     SBError,
+    SBTarget,
+    SBValue,
     eBasicTypeChar32,
     eBasicTypeDouble,
     eBasicTypeFloat,
@@ -24,7 +37,7 @@ from lldb import (
 from rust_types import is_tuple_fields
 
 if TYPE_CHECKING:
-    from lldb import SBProcess, SBTarget, SBType, SBTypeStaticField, SBValue
+    from lldb import SBProcess, SBType
 
 # from lldb.formatters import Logger
 
@@ -161,12 +174,14 @@ class ValueBuilder:
         return self.valobj.CreateValueFromData(name, data, type)
 
 
-def unwrap_unique_or_non_null(unique_or_nonnull: SBValue) -> SBValue:
+# Gets the raw pointer out of a `NonNull` or a wrapper struct with a
+# `pointer: NonNull` field (with that exact name)
+def unwrap_non_null_or_wrapper(ptr: SBValue) -> SBValue:
     # BACKCOMPAT: rust 1.32
     # https://github.com/rust-lang/rust/commit/7a0911528058e87d22ea305695f4047572c5e067
     # BACKCOMPAT: rust 1.60
     # https://github.com/rust-lang/rust/commit/2a91eeac1a2d27dd3de1bf55515d765da20fd86f
-    ptr = unique_or_nonnull.GetChildMemberWithName("pointer")
+    ptr = ptr.GetChildMemberWithName("pointer")
     return ptr if ptr.TypeIsPointerType() else ptr.GetChildAtIndex(0)
 
 
@@ -361,7 +376,7 @@ def TupleSummaryProvider(valobj: SBValue, _dict: LLDBOpaque):
 
 
 def aggregate_field_summary(valobj: SBValue, _dict) -> Generator[str, None, None]:
-    for i in range(0, valobj.GetNumChildren()):
+    for i in range(valobj.GetNumChildren()):
         child: SBValue = valobj.GetChildAtIndex(i)
         summary = child.summary
         if summary is None:
@@ -378,16 +393,6 @@ def SizeSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
     return "size=" + str(valobj.GetNumChildren())
 
 
-def vec_to_string(vec: SBValue) -> str:
-    length = vec.GetNumChildren()
-    chars = [vec.GetChildAtIndex(i).GetValueAsUnsigned() for i in range(length)]
-    return (
-        bytes(chars).decode(errors="replace")
-        if PY3
-        else "".join(chr(char) for char in chars)
-    )
-
-
 def read_string(
     process: SBProcess, address: int, length: int, error: Optional[SBError] = None
 ) -> str:
@@ -397,12 +402,31 @@ def read_string(
     If any error or exception occurs, a placeholder byte array of the form "<error: [reason]>" will
     be returned instead."""
 
+    truncated = 0
+    # LLDB can sometimes read garbage values for the length of strings due to niche optimization +
+    # one of several bugs regarding how LLDB handles discriminant values from DWARF debug info. This
+    # can result in attempted reads in sizes upwards of several thousand petabytes. To help prevent
+    # the debugger from hard-crashing or eating all the OS's RAM, we defer to LLDB's setting
+    max_len = (
+        process.GetTarget()
+        .GetDebugger()
+        .GetSetting("target.max-string-summary-length")
+        .GetIntegerValue(fail_value=1024)  # fall-back to LLDB default
+    )
+    if length > max_len:
+        truncated = length - max_len
+        length = max_len
+
     if error is None:
         error = SBError()
     try:
         data = process.ReadMemory(address, length, error)
         if error.Success():
-            return '"' + data.decode("utf-8", "replace") + '"'
+            output = f"\"{data.decode('utf-8', 'replace')}\""
+            if truncated > 0:
+                output += f" <summary truncated by {truncated} bytes>"
+
+            return output
         else:
             return f"<error: {error.GetCString()}>"
     except Exception as e:
@@ -417,7 +441,7 @@ def StdStringSummaryProvider(valobj: SBValue, dict: LLDBOpaque):
         .GetNonSyntheticValue()
     )
 
-    pointer = unwrap_unique_or_non_null(
+    pointer = unwrap_non_null_or_wrapper(
         inner_vec.GetChildMemberWithName("buf")
         .GetChildMemberWithName("inner")
         .GetChildMemberWithName("ptr")
@@ -453,7 +477,7 @@ def StdOsStringSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
     if is_windows:
         inner_vec = inner_vec.GetChildAtIndex(0)
 
-    pointer = unwrap_unique_or_non_null(
+    pointer = unwrap_non_null_or_wrapper(
         inner_vec.GetChildMemberWithName("buf")
         .GetChildMemberWithName("inner")
         .GetChildMemberWithName("ptr")
@@ -542,7 +566,7 @@ def sequence_formatter(output: str, valobj: SBValue, _dict: LLDBOpaque):
         return output
 
     long: bool = False
-    for i in range(0, length):
+    for i in range(length):
         if len(output) > 32:
             long = True
             break
@@ -610,11 +634,13 @@ class StdStringSyntheticProvider:
         ptr_size = valobj.GetTarget().GetAddressByteSize() * 8
         self.no_hi_bit_max = 1 << (ptr_size - 1)
 
+        self.element_type = valobj.GetType().GetBasicType(eBasicTypeUnsignedChar)
+
         self.update()
 
     def update(self):
         inner_vec = self.valobj.GetChildMemberWithName("vec").GetNonSyntheticValue()
-        self.data_ptr = unwrap_unique_or_non_null(
+        self.data_ptr = unwrap_non_null_or_wrapper(
             inner_vec.GetChildMemberWithName("buf")
             .GetChildMemberWithName("inner")
             .GetChildMemberWithName("ptr")
@@ -637,8 +663,6 @@ class StdStringSyntheticProvider:
             self.length = 0
         else:
             self.length = inner_vec.GetChildMemberWithName("len").GetValueAsUnsigned()
-
-        self.element_type = self.data_ptr.GetType().GetPointeeType()
 
     def has_children(self) -> bool:
         return True
@@ -666,16 +690,28 @@ class StdStringSyntheticProvider:
 
 
 class MSVCStrSyntheticProvider:
-    _name_map: Dict[str, str] = {
+    _name_map: ClassVar[Dict[str, str]] = {
         "ref$<str$>": "&str",
         "ref_mut$<str$>": "&mut str",
         "ptr_const$<str$>": "*const str",
         "ptr_mut$<str$>": "*mut str",
     }
-    __slots__ = ["data_ptr", "length", "valobj"]
+    __slots__ = ("data_ptr", "length", "type_name", "valobj")
+
+    @staticmethod
+    def _normalize_type_name(name: str):
+        if (type_name := MSVCStrSyntheticProvider._name_map.get(name)) is not None:
+            return type_name
+        # we use `startswith` instead of an exact match because we don't know for sure which
+        # allocator is being used
+        elif name.startswith("alloc::boxed::Box<str$"):
+            return "Box<str>"
+        else:
+            return name
 
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
         self.valobj = valobj
+        self.type_name = self._normalize_type_name(self.valobj.GetTypeName())
         self.update()
 
     def update(self):
@@ -709,14 +745,224 @@ class MSVCStrSyntheticProvider:
         return element
 
     def get_type_name(self):
-        name = self.valobj.GetTypeName()
+        return self.type_name
 
-        if (type_name := self._name_map.get(name)) is not None:
-            return type_name
-        elif name.startswith("alloc::boxed::Box<str$"):
-            return "Box<str>"
-        else:
-            return name
+
+class EnumLayout:
+    exact_variants: Dict[int, Tuple[int, str]]
+    """
+    A dict of `discriminant: (variant_index, variant_name)`
+    """
+
+    # I'm like 95% sure there can only ever be 1 range variant, but the niche enum generation is a
+    # bit obtuse so just to be safe, we'll store them as if there can be more than one
+    range_variants: Sequence[Tuple[int, str, Optional[range]]]
+    """
+    A sequence of `(variant_index, variant_name, discriminant)` tuples. `discriminant` comes in 2
+    varieties:
+        1. `range` - discr must be within range, note that `start` can be greater than `end`, in
+        which case a discr match is `discr <= end or discr >= start`
+
+        2. `None` - is matched when no other variant matches
+    """
+
+    __slots__ = ("exact_variants", "range_variants")
+
+    def __init__(self, ty: SBType, target: SBTarget):
+        self.exact_variants = {}
+        self.range_variants = []
+        if ty.GetName().startswith("enum2$<"):
+            self.variants_from_msvc(ty, target)
+
+    def get_variant_idx_and_name(self, tag: int) -> Optional[Tuple[int, str]]:
+        if (result := self.exact_variants.get(tag)) is not None:
+            return result
+
+        for variant in self.range_variants:
+            discr = variant[2]
+            if discr is None:  # for non-msvc targets
+                return variant[:-1]
+
+            # Discriminants are implemented via `WrappingRange` in Rust, which is an
+            # *inclusive range* (e.g. 0..=n). If `start` is greater than `end`, the range
+            # wraps.
+            if discr.start <= discr.stop:
+                if discr.start <= tag <= discr.stop:
+                    return variant[:-1]
+            elif tag >= discr.start or tag <= discr.stop:
+                return variant[:-1]
+
+        return None
+
+    def variants_from_msvc(self, ty: SBType, target: SBTarget):
+        field_count: int = ty.GetNumberOfFields()
+
+        # single variant enums output the `tag` field as a static instead of a field
+        # See: compiler/rustc_codegen_llvm/src/debuginfo/metadata/enums/cpp_like.rs
+        # `build_single_variant_union_fields`
+        if field_count == 1:
+            # `GetConstantValue` doesn't work here because this tag value isn't `const` qualified.
+            # There's only one variant though, so no trouble pulling the name from the enum type.
+            name = ty.GetStaticFieldWithName("tag").GetType().GetEnumMembers()[0].name
+            self.range_variants = ((0, name, None),)
+            return
+
+        # at time of writing (Nov 2026), `tag` is ALWAYS the last field.
+        # for 128 bit enums, the final field is an anonymous struct w/ no field name:
+        # ```
+        # (lldb) script lldb.frame.var("big_discr").GetType().GetFieldAtIndex(2)
+        # +0: (struct  {
+        #     unsigned long long tag128_lo;
+        #     unsigned long long tag128_hi;
+        # }) (null)
+        # ```
+        # We can use the absence of a name on that field to check
+        # if we need to process 128-bit discrs
+        is_128bit = ty.GetFieldAtIndex(ty.GetNumberOfFields() - 1).GetName() is None
+        range_variants = []
+
+        for i in range(ty.GetNumberOfFields() - 1):
+            field = ty.GetFieldAtIndex(i)
+            variant = field.GetType()
+
+            if is_128bit:
+                discr = EnumLayout.msvc_discr_128(variant, target)
+            else:
+                discr = EnumLayout.msvc_discr(variant, target)
+
+            name = (
+                variant.GetStaticFieldWithName("NAME")
+                .GetConstantValue(target)
+                .GetValue()
+            )
+
+            if isinstance(discr, int):
+                self.exact_variants[discr] = (i, name)
+            else:
+                range_variants.append((i, name, discr))
+
+        self.range_variants = tuple(range_variants)
+
+    @staticmethod
+    def msvc_discr(ty: SBType, target: SBTarget) -> int | range:
+        if (discr := ty.GetStaticFieldWithName("DISCR_EXACT")).IsValid():
+            return discr.GetConstantValue(target).GetValueAsUnsigned()
+
+        start = (
+            ty.GetStaticFieldWithName("DISCR_BEGIN")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+        end = (
+            ty.GetStaticFieldWithName("DISCR_END")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+
+        return range(start, end)
+
+    @staticmethod
+    def msvc_discr_128(ty: SBType, target: SBTarget) -> int | range:
+        if (lo := ty.GetStaticFieldWithName("DISCR128_EXACT_LO")).IsValid():
+            hi = ty.GetStaticFieldWithName("DISCR128_EXACT_HI")
+
+            return (
+                hi.GetConstantValue(target).GetValueAsUnsigned() << 64
+            ) | lo.GetConstantValue(target).GetValueAsUnsigned()
+
+        start_hi = (
+            ty.GetStaticFieldWithName("DISCR128_BEGIN_HI")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+        start_lo = (
+            ty.GetStaticFieldWithName("DISCR128_BEGIN_LO")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+
+        end_hi = (
+            ty.GetStaticFieldWithName("DISCR128_END_HI")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+        end_lo = (
+            ty.GetStaticFieldWithName("DISCR128_END_LO")
+            .GetConstantValue(target)
+            .GetValueAsUnsigned()
+        )
+
+        start = (start_hi << 64) | start_lo
+        end = (end_hi << 64) | end_lo
+
+        return range(start, end)
+
+
+class EnumLayoutCache:
+    # Caching without 1. offering outdated info and 2. becoming a memory leak is somewhat difficult.
+    # I'm going to describe a bunch of different options and their tradeoffs so that nobody wastes
+    # their time investigating them again, so bear with me.
+    #
+    # The major issues are:
+    #   * What can we use as a top-level key?
+    #   * If the user recompiles and relaunches the application without closing LLDB, how can we
+    # ensure that the outdated entries are removed?
+    #
+    # While the second point isn't a super common usecase of LLDB, we don't want to throw it under
+    # the bus.
+    #
+    # SBType
+    # Using SBType as the key is difficult. SBType does not have a `GetID()`. `id(ty)` also doesn't
+    # work because LLDB creates a new python object each time a type is asked for, even if it's the
+    # same underlying type. `SBType` isn't hashable either. One option is to use `str(type)`, since
+    # that dumps the full type layout, though it does result in strings that can be pretty long. The
+    # nice part is that it would retain layouts of types that don't change on each recompile. The
+    # worrying part is that the to-string impl of `SBType` isn't exactly guaranteed, so it could
+    # change to e.g. just the type name at some point down the line and break things out from under
+    # us.
+    #
+    # SBModule
+    # Since the enum debuginfo is "artificial", `.GetModule` often returns an
+    # invalid module, so we aren't always able to use that UUID.
+    #
+    # SBTarget
+    # `SBTarget.GetID` exists, but I don't think a recompiled target counts as a "new" target w.r.t.
+    # this ID.
+    #
+    # SBProcess
+    # `SBProcess.GetUniqueID` is pretty reliable. This isn't the OS process ID, it's a unique int
+    # within LLDB itself. Since it's just an int, it's fast to use as a key, but also ends up
+    # not using info that doesn't change from launch-to-launch.
+    #
+    # So, all things considered, the safest option is probably `SBProcess.GetUniqueID` on the top
+    # level, and then by type name internally.
+
+    # We have to be somewhat careful to ensure that running multiple processes at once doesn't cause
+    # constant cache thrashing. Again, not super common, but something to be careful of. 8 was
+    # chosen somewhat arbitrarily, so this can be changed if it causes issues.
+    MAX_CACHE_SIZE: Final[int] = 8
+    cache: ClassVar[Dict[int, Dict[str, EnumLayout]]] = {}
+
+    @classmethod
+    def layout_for_valobj(cls, valobj: SBValue) -> EnumLayout:
+        uid = valobj.GetProcess().GetUniqueID()
+        if uid not in cls.cache:
+            if len(cls.cache) >= cls.MAX_CACHE_SIZE:
+                # Evict the oldest process
+                del cls.cache[next(iter(cls.cache))]
+
+            EnumLayoutCache.cache[uid] = {}
+
+        process = cls.cache[uid]
+
+        type_name = valobj.GetType().GetName()
+
+        if (layout := process.get(type_name)) is not None:
+            return layout
+
+        layout = EnumLayout(valobj.GetType(), valobj.GetTarget())
+        process[type_name] = layout
+        return layout
 
 
 def _getVariantName(variant: SBValue) -> str:
@@ -743,7 +989,7 @@ class ClangEncodedEnumProvider:
     DISCRIMINANT_MEMBER_NAME = "$discr$"
     VALUE_MEMBER_NAME = "value"
 
-    __slots__ = ("valobj", "variant", "value")
+    __slots__ = ("valobj", "value", "variant")
 
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
         self.valobj = valobj
@@ -817,8 +1063,24 @@ class MSVCEnumSyntheticProvider:
     valobj: SBValue
     variant: SBValue
     value: SBValue
+    type_name: str
+    layout: EnumLayout
 
-    __slots__ = ["valobj", "variant", "value"]
+    __slots__ = ("layout", "type_name", "valobj", "value", "variant")
+
+    @staticmethod
+    def _normalize_type_name(name: str) -> str:
+        # remove "enum2$<", str.removeprefix() is python 3.9+
+        name = name[7:]
+
+        # MSVC misinterprets ">>" as a shift operator, so spaces are inserted by rust to
+        # avoid that
+        if name.endswith(" >"):
+            name = name[:-2]
+        elif name.endswith(">"):
+            name = name[:-1]
+
+        return name
 
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
         self.valobj = valobj
@@ -826,71 +1088,24 @@ class MSVCEnumSyntheticProvider:
         # even if we can't find the variant for whatever reason
         self.variant = valobj
         self.value = valobj
+        self.type_name = self._normalize_type_name(self.valobj.GetTypeName())
+        self.layout = EnumLayoutCache.layout_for_valobj(valobj)
         self.update()
 
     def update(self):
-        tag: SBValue = self.valobj.GetChildMemberWithName("tag")
+        if LLDBFeature.StaticFields not in FEATURE_FLAGS:
+            # LLDB versions prior to 19.0.0 do not have the `SBTypeGetStaticField` API.
+            # With current DI generation there's not a great way to provide a "best effort"
+            # evaluation either, so we just return the object itself with no further
+            # attempts to inspect the type information
+            self.variant = self.valobj
+            self.value = self.valobj
+            return
 
-        if tag.IsValid():
-            tag: int = tag.GetValueAsUnsigned()
-            for child in self.valobj.GetNonSyntheticValue().children:
-                if not child.name.startswith("variant"):
-                    continue
+        tag_val: SBValue = self.valobj.GetChildMemberWithName("tag")
 
-                variant_type: SBType = child.GetType()
-                try:
-                    exact: SBTypeStaticField = variant_type.GetStaticFieldWithName(
-                        "DISCR_EXACT"
-                    )
-                except AttributeError:
-                    # LLDB versions prior to 19.0.0 do not have the `SBTypeGetStaticField` API.
-                    # With current DI generation there's not a great way to provide a "best effort"
-                    # evaluation either, so we just return the object itself with no further
-                    # attempts to inspect the type information
-                    self.variant = self.valobj
-                    self.value = self.valobj
-                    return
-
-                if exact.IsValid():
-                    discr: int = exact.GetConstantValue(
-                        self.valobj.target
-                    ).GetValueAsUnsigned()
-                    if tag == discr:
-                        self.variant = child
-                        self.value = child.GetChildMemberWithName("value")
-                        if (synth := self.value.GetSyntheticValue()).IsValid():
-                            self.value = synth
-
-                        return
-                else:  # if invalid, DISCR must be a range
-                    begin: int = (
-                        variant_type.GetStaticFieldWithName("DISCR_BEGIN")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-                    end: int = (
-                        variant_type.GetStaticFieldWithName("DISCR_END")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-
-                    # begin isn't necessarily smaller than end, so we must test for both cases
-                    if begin < end:
-                        if begin <= tag <= end:
-                            self.variant = child
-                            self.value = child.GetChildMemberWithName("value")
-                            if (synth := self.value.GetSyntheticValue()).IsValid():
-                                self.value = synth
-
-                            return
-                    else:
-                        if tag >= begin or tag <= end:
-                            self.variant = child
-                            self.value = child.GetChildMemberWithName("value")
-                            if (synth := self.value.GetSyntheticValue()).IsValid():
-                                self.value = synth
-
-                            return
+        if tag_val.IsValid():
+            tag: int = tag_val.GetValueAsUnsigned()
         else:  # if invalid, tag is a 128 bit value
             tag_lo: int = self.valobj.GetChildMemberWithName(
                 "tag128_lo"
@@ -901,73 +1116,17 @@ class MSVCEnumSyntheticProvider:
 
             tag: int = (tag_hi << 64) | tag_lo
 
-            for child in self.valobj.GetNonSyntheticValue().children:
-                if not child.name.startswith("variant"):
-                    continue
+        result = self.layout.get_variant_idx_and_name(tag)
 
-                variant_type: SBType = child.GetType()
-                exact_lo: SBTypeStaticField = variant_type.GetStaticFieldWithName(
-                    "DISCR128_EXACT_LO"
-                )
+        if result is None:
+            self.variant = self.valobj
+            self.value = self.valobj
+            return
 
-                if exact_lo.IsValid():
-                    exact_lo: int = exact_lo.GetConstantValue(
-                        self.valobj.target
-                    ).GetValueAsUnsigned()
-                    exact_hi: int = (
-                        variant_type.GetStaticFieldWithName("DISCR128_EXACT_HI")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-
-                    discr: int = (exact_hi << 64) | exact_lo
-                    if tag == discr:
-                        self.variant = child
-                        self.value = child.GetChildMemberWithName("value")
-                        if (synth := self.value.GetSyntheticValue()).IsValid():
-                            self.value = synth
-                        return
-                else:  # if invalid, DISCR must be a range
-                    begin_lo: int = (
-                        variant_type.GetStaticFieldWithName("DISCR128_BEGIN_LO")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-                    begin_hi: int = (
-                        variant_type.GetStaticFieldWithName("DISCR128_BEGIN_HI")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-
-                    end_lo: int = (
-                        variant_type.GetStaticFieldWithName("DISCR128_END_LO")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-                    end_hi: int = (
-                        variant_type.GetStaticFieldWithName("DISCR128_END_HI")
-                        .GetConstantValue(self.valobj.target)
-                        .GetValueAsUnsigned()
-                    )
-
-                    begin = (begin_hi << 64) | begin_lo
-                    end = (end_hi << 64) | end_lo
-
-                    # begin isn't necessarily smaller than end, so we must test for both cases
-                    if begin < end:
-                        if begin <= tag <= end:
-                            self.variant = child
-                            self.value = child.GetChildMemberWithName("value")
-                        if (synth := self.value.GetSyntheticValue()).IsValid():
-                            self.value = synth
-                            return
-                    else:
-                        if tag >= begin or tag <= end:
-                            self.variant = child
-                            self.value = child.GetChildMemberWithName("value")
-                        if (synth := self.value.GetSyntheticValue()).IsValid():
-                            self.value = synth
-                            return
+        self.variant = self.valobj.GetChildAtIndex(result[0])
+        self.value = self.variant.GetChildMemberWithName("value")
+        if (synth := self.value.GetSyntheticValue()).IsValid():
+            self.value = synth
 
     def num_children(self) -> int:
         return self.value.GetNumChildren()
@@ -982,42 +1141,20 @@ class MSVCEnumSyntheticProvider:
         return self.value.MightHaveChildren()
 
     def get_type_name(self) -> str:
-        name = self.valobj.GetTypeName()
-        # remove "enum2$<", str.removeprefix() is python 3.9+
-        name = name[7:]
-
-        # MSVC misinterprets ">>" as a shift operator, so spaces are inserted by rust to
-        # avoid that
-        if name.endswith(" >"):
-            name = name[:-2]
-        elif name.endswith(">"):
-            name = name[:-1]
-
-        return name
+        return self.type_name
 
 
 def MSVCEnumSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
     if valobj.TypeIsPointerType():
         valobj = valobj.Dereference()
-    enum_synth = MSVCEnumSyntheticProvider(valobj.GetNonSyntheticValue(), _dict)
-    variant_names: SBType = valobj.target.FindFirstType(
-        f"{enum_synth.valobj.GetTypeName()}::VariantNames"
-    )
-    try:
-        name_idx = (
-            enum_synth.variant.GetType()
-            .GetStaticFieldWithName("NAME")
-            .GetConstantValue(valobj.target)
-            .GetValueAsUnsigned()
-        )
-    except AttributeError:
+
+    if LLDBFeature.StaticFields not in FEATURE_FLAGS:
         # LLDB versions prior to 19 do not have the `SBTypeGetStaticField` API, and have no way
         # to determine the value based on the tag field.
-        tag: SBValue = valobj.GetChildMemberWithName("tag")
+        tag_val: SBValue = valobj.GetChildMemberWithName("tag")
 
-        if tag.IsValid():
-            discr: int = tag.GetValueAsUnsigned()
-            return "".join(["{tag = ", str(tag.unsigned), "}"])
+        if tag_val.IsValid():
+            tag: int = tag_val.GetValueAsUnsigned()
         else:
             tag_lo: int = valobj.GetChildMemberWithName(
                 "tag128_lo"
@@ -1026,22 +1163,36 @@ def MSVCEnumSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
                 "tag128_hi"
             ).GetValueAsUnsigned()
 
-            discr: int = (tag_hi << 64) | tag_lo
+            tag: int = (tag_hi << 64) | tag_lo
 
-        return "".join(["{tag = ", str(discr), "}"])
+        return f"{{tag = {tag}}}"
 
-    name: str = variant_names.enum_members[name_idx].name
+    non_synth = valobj.GetNonSyntheticValue()
+    tag_val: SBValue = non_synth.GetChildMemberWithName("tag")
 
-    if enum_synth.num_children() == 0:
-        return name
+    if tag_val.IsValid():
+        tag: int = tag_val.GetValueAsUnsigned()
+    else:  # if invalid, tag is a 128 bit value
+        tag_lo: int = non_synth.GetChildMemberWithName("tag128_lo").GetValueAsUnsigned()
+        tag_hi: int = non_synth.GetChildMemberWithName("tag128_hi").GetValueAsUnsigned()
 
-    child_name: str = enum_synth.value.GetChildAtIndex(0).name
+        tag: int = (tag_hi << 64) | tag_lo
+
+    result = EnumLayoutCache.layout_for_valobj(non_synth).get_variant_idx_and_name(tag)
+
+    if result is None:
+        return f"{{tag = {tag}}}"
+
+    if valobj.GetNumChildren() == 0:
+        return result[1]
+
+    child_name: str = valobj.GetChildAtIndex(0).GetName()
     if child_name == "0" or child_name == "__0":
         # enum variant is a tuple struct
-        return name + TupleSummaryProvider(enum_synth.value, _dict)
+        return result[1] + TupleSummaryProvider(valobj, _dict)
     else:
         # enum variant is a regular struct
-        return name + StructSummaryProvider(enum_synth.value, _dict)
+        return result[1] + StructSummaryProvider(valobj, _dict)
 
 
 class TupleSyntheticProvider:
@@ -1080,10 +1231,13 @@ class TupleSyntheticProvider:
 
 
 class MSVCTupleSyntheticProvider:
-    __slots__ = ["valobj"]
+    __slots__ = ("type_name", "valobj")
 
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
         self.valobj = valobj
+        type_name = self.valobj.GetTypeName()
+        # remove "tuple$<" and ">", str.removeprefix and str.removesuffix require python 3.9+
+        self.type_name = f"({type_name[7:-1].strip()})"
 
     def num_children(self) -> int:
         return self.valobj.GetNumChildren()
@@ -1106,10 +1260,7 @@ class MSVCTupleSyntheticProvider:
         return self.valobj.MightHaveChildren()
 
     def get_type_name(self) -> str:
-        name = self.valobj.GetTypeName()
-        # remove "tuple$<" and ">", str.removeprefix and str.removesuffix require python 3.9+
-        name = name[7:-1].strip()
-        return "(" + name + ")"
+        return self.type_name
 
 
 class StdVecSyntheticProvider:
@@ -1136,6 +1287,17 @@ class StdVecSyntheticProvider:
         self.element_type = None
         ptr_size = valobj.GetTarget().GetAddressByteSize() * 8
         self.no_hi_bit_max = 1 << (ptr_size - 1)
+
+        self.element_type = self.valobj.GetType().GetTemplateArgumentType(0)
+
+        if not self.element_type.IsValid():
+            arg_name = next(get_template_args(self.valobj.GetTypeName()))
+
+            self.element_type = resolve_msvc_template_arg(
+                arg_name, self.valobj.GetTarget()
+            )
+
+        self.element_type_size = self.element_type.GetByteSize()
         self.update()
 
     def num_children(self) -> int:
@@ -1152,13 +1314,13 @@ class StdVecSyntheticProvider:
         start = self.data_ptr.GetValueAsUnsigned()
         address = start + index * self.element_type_size
         element = self.data_ptr.CreateValueFromAddress(
-            "[%s]" % index, address, self.element_type
+            f"[{index}]", address, self.element_type
         )
         return element
 
     def update(self):
         buf: SBValue = self.valobj.GetChildMemberWithName("buf")
-        self.data_ptr = unwrap_unique_or_non_null(
+        self.data_ptr = unwrap_non_null_or_wrapper(
             buf.GetChildMemberWithName("inner").GetChildMemberWithName("ptr")
         )
 
@@ -1170,28 +1332,19 @@ class StdVecSyntheticProvider:
         else:
             self.length = self.valobj.GetChildMemberWithName("len").GetValueAsUnsigned()
 
-        self.element_type = self.valobj.GetType().GetTemplateArgumentType(0)
-
-        if not self.element_type.IsValid():
-            arg_name = next(get_template_args(self.valobj.GetTypeName()))
-
-            self.element_type = resolve_msvc_template_arg(arg_name, self.valobj.target)
-
-        self.element_type_size = self.element_type.GetByteSize()
-
     def has_children(self) -> bool:
         return True
 
 
 class StdSliceSyntheticProvider:
-    __slots__ = [
-        "valobj",
-        "length",
+    __slots__ = (
         "data_ptr",
-        "element_type",
         "element_size",
+        "element_type",
         "is_str",
-    ]
+        "length",
+        "valobj",
+    )
 
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
         self.valobj = valobj
@@ -1206,7 +1359,11 @@ class StdSliceSyntheticProvider:
             "ptr_const$<str>",
             "ptr_mut$<str>",
         }
+
         self.update()
+
+        self.element_type = self.data_ptr.GetType().GetPointeeType()
+        self.element_size = self.element_type.GetByteSize()
 
     def num_children(self) -> int:
         return self.length
@@ -1222,7 +1379,7 @@ class StdSliceSyntheticProvider:
         start = self.data_ptr.GetValueAsUnsigned()
         address = start + index * self.element_size
         element = self.data_ptr.CreateValueFromAddress(
-            "[%s]" % index, address, self.element_type
+            f"[{index}]", address, self.element_type
         )
 
         if self.is_str:
@@ -1232,9 +1389,6 @@ class StdSliceSyntheticProvider:
     def update(self):
         self.length = self.valobj.GetChildMemberWithName("length").GetValueAsUnsigned()
         self.data_ptr = self.valobj.GetChildMemberWithName("data_ptr")
-
-        self.element_type = self.data_ptr.GetType().GetPointeeType()
-        self.element_size = self.element_type.GetByteSize()
 
     def has_children(self) -> bool:
         return True
@@ -1297,7 +1451,15 @@ class StdVecDequeSyntheticProvider:
         # logger = Logger.Logger()
         # logger >> "[StdVecDequeSyntheticProvider] for " + str(valobj.GetName())
         self.valobj = valobj
-        self.element_type = None
+        self.element_type = self.valobj.GetType().GetTemplateArgumentType(0)
+
+        if not self.element_type.IsValid():
+            arg_name = next(get_template_args(self.valobj.GetTypeName()))
+
+            self.element_type = resolve_msvc_template_arg(arg_name, self.valobj.target)
+
+        self.element_type_size = self.element_type.GetByteSize()
+
         self.update()
 
     def num_children(self) -> int:
@@ -1314,7 +1476,7 @@ class StdVecDequeSyntheticProvider:
         start = self.data_ptr.GetValueAsUnsigned()
         address = start + ((index + self.head) % self.cap) * self.element_type_size
         element = self.data_ptr.CreateValueFromAddress(
-            "[%s]" % index, address, self.element_type
+            f"[{index}]", address, self.element_type
         )
         return element
 
@@ -1333,18 +1495,9 @@ class StdVecDequeSyntheticProvider:
             cap = cap.GetChildAtIndex(0)
         self.cap = cap.GetValueAsUnsigned()
 
-        self.data_ptr = unwrap_unique_or_non_null(
+        self.data_ptr = unwrap_non_null_or_wrapper(
             self.buf.GetChildMemberWithName("ptr")
         )
-
-        self.element_type = self.valobj.GetType().GetTemplateArgumentType(0)
-
-        if not self.element_type.IsValid():
-            arg_name = next(get_template_args(self.valobj.GetTypeName()))
-
-            self.element_type = resolve_msvc_template_arg(arg_name, self.valobj.target)
-
-        self.element_type_size = self.element_type.GetByteSize()
 
     def has_children(self) -> bool:
         return True
@@ -1398,14 +1551,14 @@ class StdOldHashMapSyntheticProvider:
         idx = table_index & self.capacity_mask
         address = pairs_start + idx * self.pair_type_size
         element = self.data_ptr.CreateValueFromAddress(
-            "[%s]" % index, address, self.pair_type
+            f"[{index}]", address, self.pair_type
         )
         if self.show_values:
             return element
         else:
             key = element.GetChildAtIndex(0)
             return self.valobj.CreateValueFromData(
-                "[%s]" % index, key.GetData(), key.GetType()
+                f"[{index}]", key.GetData(), key.GetType()
             )
 
     def update(self):
@@ -1432,7 +1585,7 @@ class StdOldHashMapSyntheticProvider:
         for idx in range(self.capacity):
             address = self.data_ptr.GetValueAsUnsigned() + idx * self.hash_uint_size
             hash_uint = self.data_ptr.CreateValueFromAddress(
-                "[%s]" % idx, address, self.hash_uint_type
+                f"[{idx}]", address, self.hash_uint_type
             )
             hash_ptr = hash_uint.GetChildAtIndex(0).GetChildAtIndex(0)
             if hash_ptr.GetValueAsUnsigned() != 0:
@@ -1469,7 +1622,7 @@ class StdHashMapSyntheticProvider:
             idx = -(idx + 1)
         address = pairs_start + idx * self.pair_type_size
         element = self.data_ptr.CreateValueFromAddress(
-            "[%s]" % index, address, self.pair_type
+            f"[{index}]", address, self.pair_type
         )
 
         if self.show_values:
@@ -1477,7 +1630,7 @@ class StdHashMapSyntheticProvider:
         else:
             key = element.GetChildAtIndex(0)
             return self.valobj.CreateValueFromData(
-                "[%s]" % index, key.GetData(), key.GetType()
+                f"[{index}]", key.GetData(), key.GetType()
             )
 
     def update(self):
@@ -1519,7 +1672,7 @@ class StdHashMapSyntheticProvider:
         for idx in range(capacity):
             address = ctrl.GetValueAsUnsigned() + idx * u8_type_size
             value = ctrl.CreateValueFromAddress(
-                "ctrl[%s]" % idx, address, u8_type
+                f"ctrl[{idx}]", address, u8_type
             ).GetValueAsUnsigned()
             is_present = value & 128 == 0
             if is_present:
@@ -1569,7 +1722,7 @@ class StdRcSyntheticProvider:
     def __init__(self, valobj: SBValue, _dict: LLDBOpaque, is_atomic: bool = False):
         self.valobj = valobj
 
-        self.ptr = unwrap_unique_or_non_null(self.valobj.GetChildMemberWithName("ptr"))
+        self.ptr = unwrap_non_null_or_wrapper(self.valobj.GetChildMemberWithName("ptr"))
 
         self.value = self.ptr.GetChildMemberWithName("data" if is_atomic else "value")
 
@@ -1655,9 +1808,7 @@ class StdCellSyntheticProvider:
 
 def StdRefSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
     borrow = valobj.GetChildMemberWithName("borrow").GetValueAsSigned()
-    return (
-        "borrow={}".format(borrow) if borrow >= 0 else "borrow_mut={}".format(-borrow)
-    )
+    return f"borrow={borrow}" if borrow >= 0 else f"borrow_mut={-borrow}"
 
 
 class StdRefSyntheticProvider:
@@ -1720,3 +1871,167 @@ def StdNonZeroNumberSummaryProvider(valobj: SBValue, _dict: LLDBOpaque) -> str:
         return str(inner_inner.GetValueAsSigned())
     else:
         return inner_inner.GetValue()
+
+
+class WidePtrSyntheticProvider:
+    """
+    Visualizer for pointers to dynamically sized types. This DOES NOT cover slices (`&[T]`) or
+    `&str`. Those have fast-path providers. This is specifically meant to handle references/pointers
+    to structs with unsized tails, such as:
+
+    ```
+    struct T {
+        a: u8,
+        b: f64,
+        c: [i32],
+    }
+    ```
+    """
+
+    WIDE_PTR_BY_UNSIZED_CHILD_ID: ClassVar[WeakValueDictionary[int, SBValue]] = (
+        WeakValueDictionary()
+    )
+
+    __slots__ = ("data_ptr", "unsized_child_depth", "valobj")
+
+    def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
+        self.valobj = valobj
+        self.data_ptr = valobj.GetChildMemberWithName("data_ptr")
+        self.unsized_child_depth = self._find_unsized_child()
+
+    def _find_unsized_child(self) -> Optional[int]:
+        """Returns the depth of the unsized child. This is the number of times one must execute:
+
+        ```
+        valobj = valobj.GetChildAtIndex(valobj.GetNumChildren() - 1).GetNonSyntheticValue()
+        ```
+
+        to retrieve the unsized child
+
+        """
+        ty = self.data_ptr.Dereference().GetType()
+        depth = 0
+
+        while ty.IsValid() and depth < 1000:
+            depth += 1
+            ty = ty.GetFieldAtIndex(max(0, ty.GetNumberOfFields() - 1)).GetType()
+
+            if ty.IsArrayType():
+                # ensure that we actually have a 0-length array as the final field
+                expected = ty.GetArrayElementType().GetArrayType(0)
+                if expected.GetName() == ty.GetName():
+                    return depth
+
+        return None
+
+    def _get_unsized_child(self) -> SBValue:
+        if self.unsized_child_depth is None:
+            return SBValue()
+
+        valobj = self.data_ptr.GetNonSyntheticValue()
+
+        for _ in range(self.unsized_child_depth):
+            valobj = valobj.GetChildAtIndex(
+                max(0, valobj.GetNumChildren() - 1)
+            ).GetNonSyntheticValue()
+
+        return valobj
+
+    def update(self):
+        # If the `UnsizedSyntheticProvider` can't find this by itself, we need to cache this class
+        # manually so that `UnsizedSyntheticProvider` can still look it up.
+        if LLDBFeature.GetParent not in FEATURE_FLAGS:
+            unsized_child = self._get_unsized_child()
+            if unsized_child.IsValid():
+                print(f"found child (id#{unsized_child.GetID()}): {unsized_child}")
+                WidePtrSyntheticProvider.WIDE_PTR_BY_UNSIZED_CHILD_ID[
+                    unsized_child.GetID()
+                ] = self.valobj
+
+    def has_children(self) -> bool:
+        return True
+
+    def num_children(self) -> int:
+        return self.data_ptr.GetNumChildren()
+
+    def get_child_idx(self, name: str) -> int:
+        return self.data_ptr.GetIndexOfChildWithName(name)
+
+    def get_child_at_index(self, idx: int) -> Optional[SBValue]:
+        return self.data_ptr.GetChildAtIndex(idx)
+
+
+class UnsizedSyntheticProvider:
+    valobj: SBValue
+    parent: SBValue
+    as_array: SBValue
+    len: int
+    __slots__ = ("as_array", "len", "parent", "type_name", "valobj")
+
+    def __init__(self, valobj: SBValue, _dict: LLDBOpaque):
+        self.valobj = valobj
+        self.as_array = valobj
+        self.parent = SBValue()
+        self.len = 0
+
+        self.type_name = f"[{valobj.GetType().GetArrayElementType().GetName()}]"
+
+        # `GetParent` allows us to traverse up the valobj tree until we find the pointer, which we
+        # can grab the length from. Without the ability to do that, we need to look up the parent
+        # from the cache
+        if LLDBFeature.GetParent in FEATURE_FLAGS:
+            self._find_parent_wideptr()
+        else:
+            self.parent = WidePtrSyntheticProvider.WIDE_PTR_BY_UNSIZED_CHILD_ID.get(
+                self.valobj.GetID(), self.parent
+            )
+
+    def _find_parent_wideptr(self):
+        valobj = self.valobj
+        # just in case
+        no_inf_loop = 0
+
+        while valobj.IsValid() and no_inf_loop < 1000:
+            no_inf_loop += 1
+            valobj = valobj.GetParent().GetNonSyntheticValue()
+
+            if (
+                valobj.GetNumChildren() == 2
+                and valobj.GetChildMemberWithName("data_ptr").IsValid()
+                and (len := valobj.GetChildMemberWithName("length")).IsValid()
+            ):
+                self.parent = valobj
+                self.len = len.GetValueAsUnsigned()
+
+    def update(self):
+        if self.parent.IsValid():
+            self.len = self.parent.GetChildMemberWithName("length").GetValueAsUnsigned(
+                0
+            )
+
+            self.as_array = self.valobj.Cast(
+                self.valobj.GetType().GetArrayElementType().GetArrayType(self.len)
+            )
+        else:
+            self.as_array = self.valobj
+            self.len = 0
+
+    def has_children(self) -> bool:
+        return self.len != 0
+
+    def num_children(self):
+        return self.len
+
+    def get_child_index(self, name: str) -> int:
+        index = name.lstrip("[").rstrip("]")
+        if index.isdigit():
+            return int(index)
+        else:
+            return -1
+
+    def get_child_at_index(self, index: int) -> Optional[SBValue]:
+        if index < self.len:
+            return self.as_array.GetChildAtIndex(index)
+
+    def get_type_name(self) -> str:
+        return self.type_name

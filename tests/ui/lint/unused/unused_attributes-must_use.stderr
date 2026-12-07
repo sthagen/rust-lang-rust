@@ -3,10 +3,12 @@ error: the `must_use` attribute cannot be used on macro calls
    |
 LL | #[must_use]
    |   ^^^^^^^^
+...
+LL | global_asm!("");
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
-   = note: placing this attribute on a macro invocation does nothing even if the macro expands to what would be a valid target for the attribute
+   = note: attributes on a macro invocation apply to the invocation itself and are not forwarded to its expansion
 note: the lint level is defined here
   --> $DIR/unused_attributes-must_use.rs:4:9
    |
@@ -18,6 +20,8 @@ error: the `must_use` attribute cannot be used on extern crates
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | extern crate std as std2;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -27,6 +31,8 @@ error: the `must_use` attribute cannot be used on modules
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | mod test_mod {}
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -36,6 +42,8 @@ error: the `must_use` attribute cannot be used on use statements
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | use std::arch::global_asm;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -45,6 +53,8 @@ error: the `must_use` attribute cannot be used on constants
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | const CONST: usize = 4;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -54,6 +64,8 @@ error: the `must_use` attribute cannot be used on statics
    |
 LL | #[must_use]
    |   ^^^^^^^^
+...
+LL | static STATIC: usize = 4;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -63,6 +75,8 @@ error: the `must_use` attribute cannot be used on inherent impl blocks
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | impl U {
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -72,6 +86,8 @@ error: the `must_use` attribute cannot be used on foreign modules
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | extern "Rust" {
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -81,6 +97,8 @@ error: the `must_use` attribute cannot be used on type aliases
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | type UseMe = ();
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -99,57 +117,58 @@ error: the `must_use` attribute cannot be used on trait impl blocks
    |
 LL | #[must_use]
    |   ^^^^^^^^
-   |
-   = help: the `must_use` attribute can be applied to data types, functions, and traits
-   = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
-
-error: the `must_use` attribute cannot be used on trait aliases
-  --> $DIR/unused_attributes-must_use.rs:107:3
-   |
-LL | #[must_use]
-   |   ^^^^^^^^
+LL |
+LL | impl Use for () {
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on macro defs
-  --> $DIR/unused_attributes-must_use.rs:111:3
+  --> $DIR/unused_attributes-must_use.rs:108:3
    |
 LL | #[must_use]
    |   ^^^^^^^^
+LL |
+LL | macro_rules! cool_macro {
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on statements
-  --> $DIR/unused_attributes-must_use.rs:120:7
+  --> $DIR/unused_attributes-must_use.rs:117:7
    |
 LL |     #[must_use]
    |       ^^^^^^^^
+LL |
+LL |     let x = || {};
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on closures
-  --> $DIR/unused_attributes-must_use.rs:125:15
+  --> $DIR/unused_attributes-must_use.rs:122:15
    |
 LL |     let x = #[must_use]
    |               ^^^^^^^^
+LL |
+LL |     || {};
    |
    = help: the `must_use` attribute can be applied to data types, foreign functions, functions, methods, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on match arms
-  --> $DIR/unused_attributes-must_use.rs:148:11
+  --> $DIR/unused_attributes-must_use.rs:145:11
    |
 LL |         #[must_use]
    |           ^^^^^^^^
+LL |
+LL |         Some(res) => res,
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on struct fields
-  --> $DIR/unused_attributes-must_use.rs:157:30
+  --> $DIR/unused_attributes-must_use.rs:154:30
    |
 LL |     let s = PatternField { #[must_use]  foo: 123 };
    |                              ^^^^^^^^
@@ -158,7 +177,7 @@ LL |     let s = PatternField { #[must_use]  foo: 123 };
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: the `must_use` attribute cannot be used on pattern fields
-  --> $DIR/unused_attributes-must_use.rs:159:26
+  --> $DIR/unused_attributes-must_use.rs:156:26
    |
 LL |     let PatternField { #[must_use] foo } = s;
    |                          ^^^^^^^^
@@ -171,6 +190,8 @@ error: the `must_use` attribute cannot be used on associated consts
    |
 LL |     #[must_use]
    |       ^^^^^^^^
+LL |
+LL |     const ASSOC_CONST: usize = 4;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -180,6 +201,8 @@ error: the `must_use` attribute cannot be used on associated types
    |
 LL |     #[must_use]
    |       ^^^^^^^^
+LL |
+LL |     type AssocTy;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -189,6 +212,8 @@ error: the `must_use` attribute cannot be used on trait methods in impl blocks
    |
 LL |     #[must_use]
    |       ^^^^^^^^
+LL |
+LL |     fn get_four(&self) -> usize {
    |
    = help: the `must_use` attribute can be applied to data types, foreign functions, functions, inherent methods, provided trait methods, required trait methods, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
@@ -198,12 +223,14 @@ error: the `must_use` attribute cannot be used on foreign statics
    |
 LL |     #[must_use]
    |       ^^^^^^^^
+LL |
+LL |     static FOREIGN_STATIC: usize;
    |
    = help: the `must_use` attribute can be applied to data types, functions, and traits
    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
 
 error: unused `X` that must be used
-  --> $DIR/unused_attributes-must_use.rs:130:5
+  --> $DIR/unused_attributes-must_use.rs:127:5
    |
 LL |     X;
    |     ^
@@ -213,76 +240,76 @@ note: the lint level is defined here
    |
 LL | #![deny(unused_attributes, unused_must_use)]
    |                            ^^^^^^^^^^^^^^^
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = X;
    |     +++++++
 
 error: unused `Y` that must be used
-  --> $DIR/unused_attributes-must_use.rs:131:5
+  --> $DIR/unused_attributes-must_use.rs:128:5
    |
 LL |     Y::Z;
    |     ^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = Y::Z;
    |     +++++++
 
 error: unused `U` that must be used
-  --> $DIR/unused_attributes-must_use.rs:132:5
+  --> $DIR/unused_attributes-must_use.rs:129:5
    |
 LL |     U { unit: () };
    |     ^^^^^^^^^^^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = U { unit: () };
    |     +++++++
 
 error: unused return value of `U::method` that must be used
-  --> $DIR/unused_attributes-must_use.rs:133:5
+  --> $DIR/unused_attributes-must_use.rs:130:5
    |
 LL |     U::method();
    |     ^^^^^^^^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = U::method();
    |     +++++++
 
 error: unused return value of `foo` that must be used
-  --> $DIR/unused_attributes-must_use.rs:134:5
+  --> $DIR/unused_attributes-must_use.rs:131:5
    |
 LL |     foo();
    |     ^^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = foo();
    |     +++++++
 
 error: unused return value of `foreign_foo` that must be used
-  --> $DIR/unused_attributes-must_use.rs:137:9
+  --> $DIR/unused_attributes-must_use.rs:134:9
    |
 LL |         foreign_foo();
    |         ^^^^^^^^^^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |         let _ = foreign_foo();
    |         +++++++
 
 error: unused return value of `Use::get_four` that must be used
-  --> $DIR/unused_attributes-must_use.rs:145:5
+  --> $DIR/unused_attributes-must_use.rs:142:5
    |
 LL |     ().get_four();
    |     ^^^^^^^^^^^^^
    |
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 LL |     let _ = ().get_four();
    |     +++++++
 
-error: aborting due to 29 previous errors
+error: aborting due to 28 previous errors
 

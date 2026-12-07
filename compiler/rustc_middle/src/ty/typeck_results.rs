@@ -23,8 +23,8 @@ use crate::mir::FakeReadCause;
 use crate::thir::DerefPatBorrowMode;
 use crate::traits::ObligationCause;
 use crate::ty::{
-    self, BoundVar, CanonicalPolyFnSig, ClosureSizeProfileData, GenericArgKind, GenericArgs,
-    GenericArgsRef, Ty, UserArgs, tls,
+    self, BoundVar, CanonicalPolyFnSig, ClosureSizeProfileData, GenericArgKind, GenericArgs, Ty,
+    UserArgs, tls,
 };
 
 #[derive(TyEncodable, TyDecodable, Debug, StableHash)]
@@ -54,7 +54,7 @@ pub struct TypeckResults<'tcx> {
     /// of this node. This only applies to nodes that refer to entities
     /// parameterized by type parameters, such as generic fns, types, or
     /// other items.
-    node_args: ItemLocalMap<GenericArgsRef<'tcx>>,
+    node_args: ItemLocalMap<GenericArgs<'tcx>>,
 
     /// This will either store the canonicalized types provided by the user
     /// or the generic parameters that the user explicitly gave (if any) attached
@@ -206,7 +206,7 @@ pub struct TypeckResults<'tcx> {
 
     /// Goals proven during HIR typeck which may be potentially region dependent.
     ///
-    /// Borrowck *uniquifies* regions which may cause these goal to be ambiguous in MIR
+    /// Borrowck *uniquifies* regions which may cause these goals to be ambiguous in MIR
     /// type check. We ICE if goals fail in borrowck to detect bugs during MIR building or
     /// missed checks in HIR typeck. To avoid ICE due to region dependence we store all
     /// goals which may be region dependent and reprove them in case borrowck encounters
@@ -228,6 +228,9 @@ pub struct TypeckResults<'tcx> {
 
     /// Container types and field indices of `offset_of!` expressions
     offset_of_data: ItemLocalMap<Vec<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
+
+    /// Resolved root and per-field step information for `raw_handle!` expressions.
+    raw_handle_data: ItemLocalMap<RawHandleData<'tcx>>,
 }
 
 impl<'tcx> TypeckResults<'tcx> {
@@ -261,6 +264,7 @@ impl<'tcx> TypeckResults<'tcx> {
             transmutes_to_check: Default::default(),
             offloads_to_check: Default::default(),
             offset_of_data: Default::default(),
+            raw_handle_data: Default::default(),
         }
     }
 
@@ -357,16 +361,16 @@ impl<'tcx> TypeckResults<'tcx> {
         self.node_types.get(&id.local_id).cloned()
     }
 
-    pub fn node_args_mut(&mut self) -> LocalTableInContextMut<'_, GenericArgsRef<'tcx>> {
+    pub fn node_args_mut(&mut self) -> LocalTableInContextMut<'_, GenericArgs<'tcx>> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.node_args }
     }
 
-    pub fn node_args(&self, id: HirId) -> GenericArgsRef<'tcx> {
+    pub fn node_args(&self, id: HirId) -> GenericArgs<'tcx> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
         self.node_args.get(&id.local_id).cloned().unwrap_or_else(|| GenericArgs::empty())
     }
 
-    pub fn node_args_opt(&self, id: HirId) -> Option<GenericArgsRef<'tcx>> {
+    pub fn node_args_opt(&self, id: HirId) -> Option<GenericArgs<'tcx>> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
         self.node_args.get(&id.local_id).cloned()
     }
@@ -595,6 +599,14 @@ impl<'tcx> TypeckResults<'tcx> {
         &mut self,
     ) -> LocalTableInContextMut<'_, Vec<(Ty<'tcx>, VariantIdx, FieldIdx)>> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.offset_of_data }
+    }
+
+    pub fn raw_handle_data(&self) -> LocalTableInContext<'_, RawHandleData<'tcx>> {
+        LocalTableInContext { hir_owner: self.hir_owner, data: &self.raw_handle_data }
+    }
+
+    pub fn raw_handle_data_mut(&mut self) -> LocalTableInContextMut<'_, RawHandleData<'tcx>> {
+        LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.raw_handle_data }
     }
 }
 
@@ -880,7 +892,7 @@ impl<'tcx> IsIdentity for CanonicalUserType<'tcx> {
                     return false;
                 }
 
-                iter::zip(user_args.args, BoundVar::ZERO..).all(|(arg, cvar)| {
+                iter::zip(user_args.args.as_slice(), BoundVar::ZERO..).all(|(arg, cvar)| {
                     match arg.kind() {
                         GenericArgKind::Type(ty) => match ty.kind() {
                             ty::Bound(debruijn, b) => {
@@ -940,4 +952,20 @@ pub struct Rust2024IncompatiblePatInfo {
     pub bad_ref_pats: bool,
     /// If `true`, we can give a simpler suggestion solely by eliding explicit binding modifiers.
     pub suggest_eliding_modes: bool,
+}
+
+/// Resolved root and per-field step information for a `raw_handle!(..)` expression.
+#[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct RawHandleData<'tcx> {
+    pub root_ty: Ty<'tcx>,
+    pub mutability: Mutability,
+    /// One entry per `PlaceExprKind::Field` in `PlaceExpr::projections`, in inner-to-outer order.
+    pub fields: Vec<RawHandleField<'tcx>>,
+}
+
+#[derive(Copy, Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct RawHandleField<'tcx> {
+    pub adjusted_base_ty: Ty<'tcx>,
+    pub field_idx: FieldIdx,
+    pub autoderefs: u32,
 }

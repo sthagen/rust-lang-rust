@@ -2,7 +2,6 @@ use std::mem;
 
 use rustc_index::IndexVec;
 use rustc_middle::mir::*;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{bug, span_bug};
 use smallvec::{SmallVec, smallvec};
@@ -174,6 +173,9 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
                             | ty::Placeholder(_) => {
                                 bug!("When Place is Deref it's type shouldn't be {place_ty:#?}")
                             }
+
+                            // FIXME(scrabsha)
+                            ty::View(..) => unimplemented!(),
                         },
                         MoveSubPath::Field(_) => match place_ty.kind() {
                             ty::Adt(adt, _) => {
@@ -214,6 +216,9 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
                             | ty::Placeholder(_) => bug!(
                                 "When Place contains ProjectionElem::Field its type shouldn't be {place_ty:#?}"
                             ),
+
+                            // FIXME(scrabsha)
+                            ty::View(..) => unimplemented!(),
                         },
                         MoveSubPath::ConstantIndex(_) => match place_ty.kind() {
                             ty::Slice(_) => {
@@ -222,8 +227,9 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
                             ty::Array(_, _) => (),
                             _ => bug!("Unexpected type {:#?}", place_ty.is_array()),
                         },
-                        MoveSubPath::Downcast(_) => (),
-                        MoveSubPath::UnwrapUnsafeBinder => (),
+                        MoveSubPath::Downcast(_)
+                        | MoveSubPath::UnwrapUnsafeBinder
+                        | MoveSubPath::Wrap => (),
                     };
 
                     move_elem
@@ -354,7 +360,7 @@ pub(super) fn gather_moves<'tcx>(
         }
 
         builder.loc = Location { block: bb, statement_index: block.statements.len() };
-        builder.gather_terminator(block.terminator());
+        builder.gather_terminator(&block.terminator);
     }
 
     builder.finalize()
@@ -366,7 +372,7 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
             if let Some(path) = self.data.rev_lookup.find_local(arg) {
                 let init = self.data.inits.push(Init {
                     path,
-                    kind: InitKind::Deep,
+                    kind: InitKind::Unconditional,
                     location: InitLocation::Argument(arg),
                 });
 
@@ -392,7 +398,7 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
             }
             StatementKind::Assign((place, rval)) => {
                 self.create_move_path(*place);
-                self.gather_init(place.as_ref(), InitKind::Deep);
+                self.gather_init(place.as_ref(), InitKind::Unconditional);
                 self.gather_rvalue(rval);
             }
             StatementKind::FakeRead((_, place)) => {
@@ -474,7 +480,7 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
             TerminatorKind::Yield { ref value, resume_arg: place, .. } => {
                 self.gather_operand(value);
                 self.create_move_path(place);
-                self.gather_init(place.as_ref(), InitKind::Deep);
+                self.gather_init(place.as_ref(), InitKind::OnReturn);
             }
             TerminatorKind::Call {
                 ref func,
@@ -491,7 +497,7 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
                 }
                 if let Some(_bb) = target {
                     self.create_move_path(destination);
-                    self.gather_init(destination.as_ref(), InitKind::NonPanicPathOnly);
+                    self.gather_init(destination.as_ref(), InitKind::OnReturn);
                 }
             }
             TerminatorKind::TailCall { ref func, ref args, .. } => {
@@ -517,14 +523,14 @@ impl<'a, 'tcx, F: Fn(Ty<'tcx>) -> bool> MoveDataBuilder<'a, 'tcx, F> {
                         InlineAsmOperand::Out { reg: _, late: _, place, .. } => {
                             if let Some(place) = place {
                                 self.create_move_path(place);
-                                self.gather_init(place.as_ref(), InitKind::Deep);
+                                self.gather_init(place.as_ref(), InitKind::OnReturn);
                             }
                         }
                         InlineAsmOperand::InOut { reg: _, late: _, ref in_value, out_place } => {
                             self.gather_operand(in_value);
                             if let Some(out_place) = out_place {
                                 self.create_move_path(out_place);
-                                self.gather_init(out_place.as_ref(), InitKind::Deep);
+                                self.gather_init(out_place.as_ref(), InitKind::OnReturn);
                             }
                         }
                         InlineAsmOperand::Const { value: _ }

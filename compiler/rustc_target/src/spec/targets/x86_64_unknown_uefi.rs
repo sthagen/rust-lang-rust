@@ -2,12 +2,13 @@
 // uefi-base module for generic UEFI options. On x86_64 systems (mostly called "x64" in the spec)
 // UEFI systems always run in long-mode, have the interrupt-controller pre-configured and force a
 // single-CPU execution.
-// The win64 ABI is used. It differs from the sysv64 ABI, so we must use a windows target with
-// LLVM. "x86_64-unknown-windows" is used to get the minimal subset of windows-specific features.
+// The win64 ABI is used. It differs from the sysv64 ABI, so we must use an LLVM target that
+// follows it: "x86_64-unknown-uefi" with LLVM 24 and later, "x86_64-unknown-windows" with LLVM 23
+// and earlier.
 
 use rustc_abi::{CanonAbi, X86Call};
 
-use crate::spec::{Arch, RustcAbi, Target, TargetMetadata, base};
+use crate::spec::{Arch, RustcAbi, StdSupport, Target, TargetMetadata, base};
 
 pub(crate) fn target() -> Target {
     let mut base = base::uefi_msvc::opts();
@@ -30,12 +31,13 @@ pub(crate) fn target() -> Target {
     base.rustc_abi = Some(RustcAbi::Softfloat);
 
     Target {
-        llvm_target: "x86_64-unknown-windows".into(),
+        llvm_target: "x86_64-unknown-uefi".into(),
         metadata: TargetMetadata {
             description: Some("64-bit UEFI".into()),
             tier: Some(2),
             host_tools: Some(false),
-            std: None, // ?
+            std: None,                                     // ?
+            standard_library_support: StdSupport::empty(), // ?
         },
         pointer_width: 64,
         data_layout:
